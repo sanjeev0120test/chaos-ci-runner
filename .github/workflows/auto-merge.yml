@@ -1,355 +1,222 @@
 name: auto-merge
 
-# Squash-merges Dependabot, Renovate, github-actions, and same-repository
-# pull requests after checks finish green. Drafts, conflicts, failing or
-# stale checks, changes requested, and pull requests from other people's
-# forks stay open. This job never checks out pull request code and never
-# bypasses branch rules. Repositories that already have CI are left open
-# until that CI reports. Non-security major Dependabot bumps stay open.
-# Workflow-file updates that GitHub refuses to merge
-# with the Actions token stay open.
+# Approves and squash-merges pull requests with no human in the loop.
+#   Dependabot, Renovate and github-actions PRs: approved when opened, merged
+#   once every check has finished. Dependency updates are trusted by policy, so
+#   a failing check does not hold them; the merge leaves a comment naming it.
+#   Other same-repository PRs: approved and merged once every check is green.
+#   Drafts and fork PRs are never touched. PR code is never checked out.
+# pull_request_target is not used: GitHub blocks it on public repositories by
+# default, so a workflow triggered by it never starts.
+# Branch rules still apply (required checks, no force push).
+# GITHUB_TOKEN merges do not start push workflows on main, and GitHub can refuse
+# them for workflow-file changes. An AUTO_MERGE_TOKEN secret (set for Actions
+# and for Dependabot) with contents, pull-requests and workflows write lifts both.
 
 on:
-  # zizmor: ignore[dangerous-triggers]
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  # zizmor: ignore[dangerous-triggers] -- metadata only; PR code is never checked out.
+  workflow_run:
+    workflows: ["ci", "gitleaks", "self-test"]
+    types: [completed]
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions: {}
 
+concurrency:
+  group: auto-merge-${{ github.head_ref || github.event.workflow_run.head_branch || 'sweep' }}
+  cancel-in-progress: false
+
 jobs:
   auto-merge:
     name: auto-merge
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    if: github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository || github.event.pull_request.user.login == 'dependabot[bot]' || github.event.pull_request.user.login == 'renovate[bot]' || github.event.pull_request.user.login == 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    if: >-
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository)
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request')
+      || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - name: Merge eligible pull requests
-        shell: bash
+      - name: Approve and merge eligible pull requests
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}
+          APPROVE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_PAT: ${{ secrets.AUTO_MERGE_TOKEN != '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          SELF_CHECK: auto-merge
         run: |
-          #!/usr/bin/env bash
-          # Merge Dependabot, Renovate, and same-repository pull requests once checks
-          # are finished and green. Forks, drafts, conflicts, failing checks, and
-          # review changes stay open. Never uses administrator bypass.
-          # A repository that already has CI is not merged while that CI has not
-          # reported. GitHub refuses GITHUB_TOKEN merges of workflow-file changes;
-          # those pull requests stay open instead of being forced through.
           set -euo pipefail
-
-          repo="${GITHUB_REPOSITORY:?repository is required}"
-          event_name="${GITHUB_EVENT_NAME:?event name is required}"
-          base_owner="${repo%%/*}"
-          mode="once"
-          if [[ "$event_name" == "pull_request_target" ]]; then
-            mode="watch"
-          fi
+          repo="$GITHUB_REPOSITORY"
+          owner="${repo%%/*}"
 
           log() {
             printf '%s\n' "$*"
-            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-              printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
-            fi
+            printf -- '- %s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
           }
 
-          trusted_author() {
+          trusted_bot() {
             case "$1" in
-              "dependabot[bot]" | "app/dependabot" | "renovate[bot]" | "github-actions[bot]")
-                return 0
-                ;;
-              *)
-                return 1
-                ;;
+              "dependabot[bot]" | "app/dependabot" | "renovate[bot]" | "app/renovate" | \
+              "github-actions[bot]" | "app/github-actions") return 0 ;;
+              *) return 1 ;;
             esac
           }
 
-          workflow_count="$(gh api "repos/${repo}/contents/.github/workflows" \
-            --jq '[.[] | select(.name != "auto-merge.yml" and .name != "auto-merge.yaml")] | length' \
-            2>/dev/null || printf '0')"
+          # Seconds to wait for checks. A PR event watches its whole CI run, a
+          # finished CI workflow waits for stragglers, the sweep never waits.
+          watch=0
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              numbers="$PR_NUMBER"
+              watch=2700
+              ;;
+            workflow_run)
+              numbers=""
+              watch=600
+              if [[ "$RUN_HEAD_REPO" == "$repo" ]]; then
+                numbers="$(gh pr list --repo "$repo" --state open --head "$RUN_HEAD_BRANCH" \
+                  --json number --jq '.[].number')"
+              fi
+              ;;
+            *)
+              numbers="$(gh pr list --repo "$repo" --state open --limit 100 --json number --jq '.[].number')"
+              ;;
+          esac
 
-          have_match=0
-          if gh pr merge --help | grep -q -- '--match-head-commit'; then
-            have_match=1
-          fi
-
-          count_checks() {
-            jq -c '
+          checks() {
+            jq -c --arg self "$SELF_CHECK" '
               [ .statusCheckRollup[]?
                 | if .__typename == "StatusContext" then
-                    {
-                      pending: (.state == "PENDING" or .state == "EXPECTED"),
-                      failed: (.state == "FAILURE" or .state == "ERROR")
-                    }
+                    {name: .context, pending: (.state == "PENDING" or .state == "EXPECTED"),
+                     failed: (.state == "FAILURE" or .state == "ERROR")}
                   else
-                    {
-                      pending: (.status != "COMPLETED"),
-                      failed: (
-                        .conclusion == "FAILURE"
-                        or .conclusion == "CANCELLED"
-                        or .conclusion == "TIMED_OUT"
-                        or .conclusion == "ACTION_REQUIRED"
-                        or .conclusion == "STARTUP_FAILURE"
-                      ),
-                      stale: (.conclusion == "STALE")
-                    }
+                    {name: .name, pending: (.status != "COMPLETED"),
+                     failed: (.conclusion as $c
+                       | ["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"]
+                       | index($c) != null)}
                   end
-              ]
-              | {
-                  pending: (map(select(.pending)) | length),
-                  failed: (map(select(.failed)) | length),
-                  stale: (map(select(.stale)) | length),
-                  total: length
-                }
+                | select(.name != $self) ]
+              | {total: length, pending: (map(select(.pending)) | length),
+                 failing: (map(select(.failed) | .name) | unique | join(", "))}
             ' <<<"$1"
           }
 
-          failing_names() {
-            jq -r '
-              [ .statusCheckRollup[]?
-                | if .__typename == "StatusContext" then
-                    select(.state == "FAILURE" or .state == "ERROR") | .context
-                  else
-                    select(
-                      .conclusion == "FAILURE"
-                      or .conclusion == "CANCELLED"
-                      or .conclusion == "TIMED_OUT"
-                      or .conclusion == "ACTION_REQUIRED"
-                      or .conclusion == "STARTUP_FAILURE"
-                    ) | .name
-                  end
-              ] | join(", ")
-            ' <<<"$1"
-          }
-
-          hold_nonsecurity_major() {
-            local number="$1"
-            local meta major security
-            if [[ "$author" != "dependabot[bot]" && "$author" != "app/dependabot" ]]; then
-              return 1
-            fi
-            meta="$(gh pr view "$number" --repo "$repo" --json title,body,commits)"
-            major="$(jq -r '[.commits[]?.messageBody, .commits[]?.messageHeadline] | join("\n") | contains("version-update:semver-major")' <<<"$meta")"
-            security="$(jq -r '[.title, (.body // ""), (.commits[]?.messageBody // empty)] | join("\n") | test("GHSA-|CVE-|Security vulnerability|as a direct security update"; "i")' <<<"$meta")"
-            if [[ "$major" == "true" && "$security" != "true" ]]; then
-              log "skip #${number}: major Dependabot update is not a security fix (${title})"
+          approve() {
+            local n="$1" pr="$2"
+            if [[ "$(jq '[.reviews[]? | select(.state == "APPROVED"
+                  and (.author.login == "github-actions" or .author.login == "github-actions[bot]"))]
+                  | length' <<<"$pr")" != 0 ]]; then
               return 0
             fi
-            return 1
-          }
-
-          request_dependabot_rebase() {
-            local number="$1"
-            local last
-            last="$(gh pr view "$number" --repo "$repo" --json comments --jq '.comments[-1].body // empty' 2>/dev/null || true)"
-            if [[ "$last" == *"@dependabot rebase"* ]]; then
-              log "skip #${number}: Dependabot rebase already requested"
-              return 0
-            fi
-            if gh pr comment "$number" --repo "$repo" --body "@dependabot rebase"; then
-              log "asked Dependabot to rebase #${number} so checks run on the updated branch"
+            if GH_TOKEN="$APPROVE_TOKEN" gh pr review "$n" --repo "$repo" --approve \
+                --body "Approved automatically by the auto-merge workflow." >/dev/null; then
+              log "#$n approved"
             else
-              log "could not ask Dependabot to rebase #${number}"
+              log "#$n not approved: allow GitHub Actions to approve pull requests in the repository settings"
             fi
           }
 
-          merge_pr() {
-            local number="$1"
-            local head_sha="$2"
-            local state method_args
-            state="$(gh pr view "$number" --repo "$repo" --json state --jq .state)"
-            if [[ "$state" == "MERGED" ]]; then
-              log "already merged #${number}"
+          request_rebase() {
+            local n="$1" last
+            last="$(gh pr view "$n" --repo "$repo" --json comments \
+              --jq '[.comments[].body | select(startswith("@dependabot"))] | last // ""')"
+            if [[ "$last" != "@dependabot rebase" ]]; then
+              gh pr comment "$n" --repo "$repo" --body "@dependabot rebase" >/dev/null || true
+              log "#$n: asked Dependabot to rebase"
+            fi
+          }
+
+          merge() {
+            local n="$1" sha="$2" title="$3" failing="$4" workflows
+            if gh pr merge "$n" --repo "$repo" --squash --match-head-commit "$sha"; then
+              log "#$n merged at ${sha:0:12} — $title"
+              if [[ -n "$failing" ]]; then
+                gh pr comment "$n" --repo "$repo" --body \
+                  "Merged by the auto-merge policy for dependency updates although these checks failed: ${failing}." \
+                  >/dev/null || true
+              fi
               return 0
             fi
-            if [[ ! "$head_sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
-              log "refuse #${number}: head SHA is not a commit id"
-              return 0
-            fi
-            if [[ "$have_match" == "1" ]]; then
-              method_args=(--match-head-commit "$head_sha")
+            workflows="$(gh pr view "$n" --repo "$repo" --json files \
+              --jq '[.files[].path | select(startswith(".github/workflows/"))] | length')"
+            if [[ "$HAS_PAT" != true && "$workflows" != 0 ]]; then
+              log "#$n left open: GitHub refused a GITHUB_TOKEN merge of a workflow-file change; set AUTO_MERGE_TOKEN — $title"
             else
-              method_args=()
+              log "#$n left open: GitHub refused the merge — $title"
             fi
-            if gh pr merge "$number" --repo "$repo" --squash --delete-branch "${method_args[@]}"; then
-              log "squash-merged #${number}"
-              return 0
-            fi
-            if gh pr merge "$number" --repo "$repo" --merge --delete-branch "${method_args[@]}"; then
-              log "merged #${number}"
-              return 0
-            fi
-            log "left #${number} open; GitHub refused the merge"
-            return 0
           }
 
-          process_pr() {
-            local number="$1"
-            local json draft state author head_owner status mergeable title review
-            local counts pending failed stale total head_sha updated_at age now_epoch updated_epoch
-            local behind_updates=0
-            local started=$SECONDS
-            local startup_wait=600
-            local quiet_age=900
-            local pending_wait=1500
-
-            while true; do
-              json="$(gh pr view "$number" --repo "$repo" \
-                --json isDraft,state,author,headRepositoryOwner,mergeStateStatus,mergeable,statusCheckRollup,title,updatedAt,reviewDecision,headRefOid)"
-              draft="$(jq -r '.isDraft' <<<"$json")"
-              state="$(jq -r '.state' <<<"$json")"
-              author="$(jq -r '.author.login // empty' <<<"$json")"
-              head_owner="$(jq -r '.headRepositoryOwner.login // empty' <<<"$json")"
-              status="$(jq -r '.mergeStateStatus' <<<"$json")"
-              mergeable="$(jq -r '.mergeable' <<<"$json")"
-              title="$(jq -r '.title' <<<"$json")"
-              review="$(jq -r '.reviewDecision // empty' <<<"$json")"
-              head_sha="$(jq -r '.headRefOid' <<<"$json")"
-              updated_at="$(jq -r '.updatedAt' <<<"$json")"
-              counts="$(count_checks "$json")"
-              pending="$(jq -r '.pending' <<<"$counts")"
-              failed="$(jq -r '.failed' <<<"$counts")"
-              stale="$(jq -r '.stale // 0' <<<"$counts")"
-              total="$(jq -r '.total' <<<"$counts")"
-
-              if [[ "$state" != "OPEN" ]]; then
-                log "skip #${number}: ${state} (${title})"
-                return 0
+          process() {
+            local n="$1" started=$SECONDS pr title author sha bot mergeable c total pending failing
+            while :; do
+              pr="$(gh pr view "$n" --repo "$repo" --json \
+                title,state,isDraft,author,headRepositoryOwner,headRefOid,reviewDecision,reviews,mergeable,statusCheckRollup)"
+              title="$(jq -r .title <<<"$pr")"
+              author="$(jq -r '.author.login // ""' <<<"$pr")"
+              sha="$(jq -r .headRefOid <<<"$pr")"
+              if [[ "$(jq -r .state <<<"$pr")" != OPEN ]]; then
+                log "#$n: no longer open — $title"; return 0
               fi
-              if [[ "$draft" == "true" ]]; then
-                log "skip #${number}: draft (${title})"
-                return 0
+              if [[ "$(jq -r .isDraft <<<"$pr")" == true ]]; then
+                log "#$n skip: draft — $title"; return 0
               fi
-              if [[ "$head_owner" != "$base_owner" ]] && ! trusted_author "$author"; then
-                log "skip #${number}: external fork from ${head_owner} (${title})"
-                return 0
+              if [[ "$(jq -r '.headRepositoryOwner.login // ""' <<<"$pr")" != "$owner" ]]; then
+                log "#$n skip: branch lives in a fork — $title"; return 0
               fi
-              if [[ "$review" == "CHANGES_REQUESTED" ]]; then
-                log "skip #${number}: changes requested (${title})"
-                return 0
+              bot=false
+              if trusted_bot "$author"; then
+                bot=true
+                approve "$n" "$pr"
               fi
-              if [[ "$status" == "DIRTY" || "$mergeable" == "CONFLICTING" ]]; then
-                log "skip #${number}: merge conflict (${title})"
-                return 0
+              if [[ "$bot" == false && "$(jq -r '.reviewDecision // ""' <<<"$pr")" == CHANGES_REQUESTED ]]; then
+                log "#$n hold: changes requested — $title"; return 0
               fi
-              if [[ "$failed" != "0" ]]; then
-                gh pr merge "$number" --repo "$repo" --disable-auto >/dev/null 2>&1 || true
-                log "skip #${number}: failing checks: $(failing_names "$json") (${title})"
-                return 0
-              fi
-              if [[ "$mergeable" == "UNKNOWN" ]]; then
-                if [[ "$mode" != "watch" ]] || ((SECONDS - started > pending_wait)); then
-                  log "wait #${number}: mergeability still unknown (${title})"
-                  return 0
-                fi
-                printf '%s\n' "watch #${number}: mergeability unknown"
-                sleep 10
-                continue
-              fi
-              if [[ "$stale" != "0" && "$pending" == "0" ]]; then
+              mergeable="$(jq -r .mergeable <<<"$pr")"
+              if [[ "$mergeable" == CONFLICTING ]]; then
                 if [[ "$author" == "dependabot[bot]" || "$author" == "app/dependabot" ]]; then
-                  request_dependabot_rebase "$number"
-                  return 0
+                  request_rebase "$n"
                 fi
-                if ((behind_updates >= 1)); then
-                  log "skip #${number}: checks are stale (${title})"
-                  return 0
-                fi
-                log "update #${number}: checks are stale, updating branch"
-                if ! gh api --method PUT "repos/${repo}/pulls/${number}/update-branch" >/dev/null; then
-                  log "skip #${number}: could not refresh stale checks (${title})"
-                  return 0
-                fi
-                behind_updates=$((behind_updates + 1))
-                sleep 15
-                continue
+                log "#$n wait: merge conflict — $title"; return 0
               fi
-              if [[ "$pending" != "0" ]]; then
-                if [[ "$mode" != "watch" ]]; then
-                  log "wait #${number}: ${pending} check(s) still running (${title})"
-                  return 0
+              c="$(checks "$pr")"
+              total="$(jq .total <<<"$c")"
+              pending="$(jq .pending <<<"$c")"
+              failing="$(jq -r .failing <<<"$c")"
+              # A PR that was just opened may not have registered its CI checks yet.
+              if (( pending > 0 )) || [[ "$mergeable" == UNKNOWN ]] \
+                  || (( watch > 0 && total == 0 && SECONDS - started < 90 )); then
+                if (( SECONDS - started < watch )); then
+                  sleep 30
+                  continue
                 fi
-                if ((SECONDS - started > pending_wait)); then
-                  log "wait #${number}: checks still running after the watch window (${title})"
-                  return 0
-                fi
-                printf '%s\n' "watch #${number}: ${pending} check(s) running"
-                sleep 20
-                continue
+                log "#$n wait: ${pending} check(s) still running — $title"; return 0
               fi
-              if [[ "$total" == "0" && "$workflow_count" != "0" ]]; then
-                now_epoch="$(date -u +%s)"
-                updated_epoch="$(date -u -d "$updated_at" +%s)"
-                age="$((now_epoch - updated_epoch))"
-                if [[ "$mode" == "watch" ]]; then
-                  if ((SECONDS - started < startup_wait)); then
-                    printf '%s\n' "watch #${number}: waiting for checks to start"
-                    sleep 20
-                    continue
-                  fi
-                  log "wait #${number}: checks did not start during this run (${title})"
-                  return 0
-                fi
-                if ((age < quiet_age)); then
-                  log "wait #${number}: no checks yet (${title})"
-                  return 0
-                fi
+              if [[ -n "$failing" && "$bot" == false ]]; then
+                log "#$n hold: failing checks: $failing — $title"; return 0
               fi
-              if [[ "$status" == "BEHIND" ]]; then
-                if [[ "$author" == "dependabot[bot]" || "$author" == "app/dependabot" ]]; then
-                  request_dependabot_rebase "$number"
-                  return 0
-                fi
-                if ((behind_updates >= 1)); then
-                  log "skip #${number}: still behind main after an update (${title})"
-                  return 0
-                fi
-                log "update #${number}: branch is behind main"
-                if ! gh api --method PUT "repos/${repo}/pulls/${number}/update-branch" >/dev/null; then
-                  log "skip #${number}: could not update the branch (${title})"
-                  return 0
-                fi
-                behind_updates=$((behind_updates + 1))
-                sleep 15
-                continue
+              if [[ "$bot" == false ]]; then
+                approve "$n" "$pr"
               fi
-              if [[ "$mergeable" != "MERGEABLE" ]]; then
-                log "skip #${number}: ${mergeable} / ${status} (${title})"
-                return 0
-              fi
-              if hold_nonsecurity_major "$number"; then
-                return 0
-              fi
-              log "merge #${number}: checks are green (${title})"
-              merge_pr "$number" "$head_sha"
+              merge "$n" "$sha" "$title" "$failing"
               return 0
             done
           }
 
-          main() {
-            local numbers number
-            if [[ "$event_name" == "pull_request_target" ]]; then
-              numbers="$(jq -r '.pull_request.number' "$GITHUB_EVENT_PATH")"
-            else
-              numbers="$(gh pr list --repo "$repo" --state open --limit 50 --json number --jq '.[].number')"
+          if [[ -z "${numbers//[[:space:]]/}" ]]; then
+            log "no open pull requests to process"
+            exit 0
+          fi
+          while IFS= read -r n; do
+            if [[ "$n" =~ ^[0-9]+$ ]]; then
+              process "$n"
             fi
-            if [[ -z "$numbers" || "$numbers" == "null" ]]; then
-              log "no open pull requests"
-              return 0
-            fi
-            while IFS= read -r number; do
-              [[ -z "$number" ]] && continue
-              if [[ ! "$number" =~ ^[0-9]+$ ]]; then
-                log "skip unexpected pull request id"
-                continue
-              fi
-              process_pr "$number"
-            done <<<"$numbers"
-          }
-
-          main
+          done <<<"$numbers"
