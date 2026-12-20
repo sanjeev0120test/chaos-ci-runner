@@ -63,6 +63,16 @@ jobs:
             printf -- '- %s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
           }
 
+          # The GitHub API fails transiently now and then; retry reads before giving up.
+          retry() {
+            local i
+            for i in 1 2 3 4; do
+              if "$@"; then return 0; fi
+              sleep $((i * 10))
+            done
+            return 1
+          }
+
           trusted_bot() {
             case "$1" in
               "dependabot[bot]" | "app/dependabot" | "renovate[bot]" | "app/renovate" | \
@@ -83,12 +93,12 @@ jobs:
               numbers=""
               watch=600
               if [[ "$RUN_HEAD_REPO" == "$repo" ]]; then
-                numbers="$(gh pr list --repo "$repo" --state open --head "$RUN_HEAD_BRANCH" \
+                numbers="$(retry gh pr list --repo "$repo" --state open --head "$RUN_HEAD_BRANCH" \
                   --json number --jq '.[].number')"
               fi
               ;;
             *)
-              numbers="$(gh pr list --repo "$repo" --state open --limit 100 --json number --jq '.[].number')"
+              numbers="$(retry gh pr list --repo "$repo" --state open --limit 100 --json number --jq '.[].number')"
               ;;
           esac
 
@@ -127,8 +137,8 @@ jobs:
 
           request_rebase() {
             local n="$1" last
-            last="$(gh pr view "$n" --repo "$repo" --json comments \
-              --jq '[.comments[].body | select(startswith("@dependabot"))] | last // ""')"
+            last="$(retry gh pr view "$n" --repo "$repo" --json comments \
+              --jq '[.comments[].body | select(startswith("@dependabot"))] | last // ""')" || last=""
             if [[ "$last" != "@dependabot rebase" ]]; then
               gh pr comment "$n" --repo "$repo" --body "@dependabot rebase" >/dev/null || true
               log "#$n: asked Dependabot to rebase"
@@ -146,8 +156,8 @@ jobs:
               fi
               return 0
             fi
-            workflows="$(gh pr view "$n" --repo "$repo" --json files \
-              --jq '[.files[].path | select(startswith(".github/workflows/"))] | length')"
+            workflows="$(retry gh pr view "$n" --repo "$repo" --json files \
+              --jq '[.files[].path | select(startswith(".github/workflows/"))] | length')" || workflows=0
             if [[ "$HAS_PAT" != true && "$workflows" != 0 ]]; then
               log "#$n left open: GitHub refused a GITHUB_TOKEN merge of a workflow-file change; set AUTO_MERGE_TOKEN — $title"
             else
@@ -158,8 +168,11 @@ jobs:
           process() {
             local n="$1" started=$SECONDS pr title author sha bot mergeable c total pending failing
             while :; do
-              pr="$(gh pr view "$n" --repo "$repo" --json \
-                title,state,isDraft,author,headRepositoryOwner,headRefOid,reviewDecision,reviews,mergeable,statusCheckRollup)"
+              if ! pr="$(retry gh pr view "$n" --repo "$repo" --json \
+                  title,state,isDraft,author,headRepositoryOwner,headRefOid,reviewDecision,reviews,mergeable,statusCheckRollup)"; then
+                log "#$n skip: GitHub did not return the pull request; the next run retries"
+                return 0
+              fi
               title="$(jq -r .title <<<"$pr")"
               author="$(jq -r '.author.login // ""' <<<"$pr")"
               sha="$(jq -r .headRefOid <<<"$pr")"
