@@ -32,6 +32,7 @@ from rich.console import Console
 
 from chaos_ci_runner import __version__
 from chaos_ci_runner.analysis import analyze
+from chaos_ci_runner.catalog import CHAOS_MESH_KINDS
 from chaos_ci_runner.cluster import Cluster, down, up
 from chaos_ci_runner.config import (
     ChaosConfig,
@@ -570,7 +571,18 @@ def _dump_diagnostics(cluster: Cluster, out_dir: Path) -> None:
                 "--all-containers=true",
             ],
         ),
-        ("get-podchaos.txt", ["kubectl", "get", "podchaos", "-A", "-o", "yaml"]),
+        (
+            "get-chaos.txt",
+            [
+                "kubectl",
+                "get",
+                ",".join(sorted(k.lower() for k in CHAOS_MESH_KINDS)),
+                "-A",
+                "-o",
+                "yaml",
+            ],
+        ),
+        ("events.txt", ["kubectl", "get", "events", "-A", "--sort-by=.lastTimestamp"]),
         ("get-jobs-litmus.txt", ["kubectl", "get", "jobs", "-n", "litmus", "-o", "yaml"]),
         (
             "logs-litmus-jobs.txt",

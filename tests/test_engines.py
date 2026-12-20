@@ -5,7 +5,11 @@ from __future__ import annotations
 import pytest
 
 from chaos_ci_runner.config import ExperimentSpec
-from chaos_ci_runner.engines.chaos_mesh import chaos_mesh_manifest, chaos_mesh_terminal_status
+from chaos_ci_runner.engines.chaos_mesh import (
+    chaos_mesh_manifest,
+    chaos_mesh_terminal_status,
+    injection_errors,
+)
 from chaos_ci_runner.engines.litmus import (
     _experiment_job,
     _rbac_manifests,
@@ -82,6 +86,28 @@ def test_paused_before_injection_is_a_failure() -> None:
     )
     assert status == "failed"
     assert "paused before injection" in message
+
+
+def test_injection_errors_report_the_latest_failure_per_target() -> None:
+    obj = {
+        "status": {
+            "experiment": {
+                "containerRecords": [
+                    {
+                        "id": "default/nginx-a",
+                        "events": [
+                            {"type": "Failed", "operation": "Apply", "message": "old"},
+                            {"type": "Failed", "operation": "Apply", "message": "netem missing\n"},
+                        ],
+                    },
+                    {"id": "default/nginx-b", "events": [{"type": "Succeeded"}]},
+                ]
+            }
+        }
+    }
+    assert injection_errors(obj) == ["default/nginx-a: netem missing"]
+    assert injection_errors({}) == []
+    assert injection_errors({"status": None}) == []
 
 
 def test_litmus_job_manifest_requires_fields() -> None:

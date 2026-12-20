@@ -33,6 +33,18 @@ DEFAULT_KIND = "PodChaos"
 # Status poll. Injection is detected within this long, and the hold
 # timer starts from that detection.
 POLL_INTERVAL_S = 1.0
+INJECTION_TIMEOUT_S = 30
+
+
+def injection_errors(obj: dict[str, Any]) -> list[str]:
+    """Latest failure Chaos Mesh recorded for each selected target."""
+    records = (obj.get("status") or {}).get("experiment", {}).get("containerRecords") or []
+    errors = []
+    for rec in records:
+        failed = [e for e in rec.get("events") or [] if e.get("type") == "Failed"]
+        if failed:
+            errors.append(f"{rec.get('id', '?')}: {failed[-1].get('message', '').strip()}")
+    return errors
 
 
 def chaos_mesh_helm_args(*, version: str, chart_repo: str) -> list[str]:
@@ -107,7 +119,8 @@ def chaos_mesh_terminal_status(
     if not injected and past_injection_deadline:
         return (
             "failed",
-            f"chaos-mesh did not inject within 60s; phase={phase!r} conditions={conditions}",
+            f"chaos-mesh did not inject within {INJECTION_TIMEOUT_S}s; "
+            f"phase={phase!r} conditions={conditions}",
         )
     return None
 
@@ -180,7 +193,7 @@ class ChaosMeshEngine:
         # Two budgets: a short one for "did the controller pick this up?"
         # and a longer one for "did chaos run for the requested duration?"
         budget_s = exp.duration_s + 90
-        injection_deadline = started + 60
+        injection_deadline = started + INJECTION_TIMEOUT_S
         status = "unknown"
         message = ""
         last_obj: dict[str, Any] = {}
@@ -234,6 +247,9 @@ class ChaosMeshEngine:
                 if decision is not None:
                     status, message = decision
                     if status == "failed":
+                        errors = injection_errors(last_obj)
+                        if errors:
+                            message += "; " + "; ".join(errors[:3])
                         log.warning("[chaos-mesh] %s", message)
                     elif (
                         injected_at is not None
