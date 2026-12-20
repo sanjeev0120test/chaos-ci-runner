@@ -35,6 +35,7 @@ What this lets teams say:
 
 - Composite 0-100 score per run:
   `60 * experiment_pass_rate + 25 * probe_success_rate + 15 * (1 - min(1, breaches/5))`.
+  Replaced in v0.8 by the weighted probe-success model.
 - Embedded in `report.json` and the Markdown report header so reviewers
   see it in the PR comment / step summary.
 - New `chaos-ci-runner regression --current <json> --baseline <json>`
@@ -84,7 +85,42 @@ What this lets teams say:
 - `gate.halt_when_steady_state_lost` skips experiments that have not
   started once a during-window probe has samples and has breached.
 
+## v0.8 - application-level chaos, end to end (shipped)
+
+- Per-experiment analysis. Samples are timestamped and attributed to
+  the fault that was active. Each fault gets availability, p50/p95/p99,
+  error-budget burn rate, and time to recover, and the next fault waits
+  until the service has settled.
+- Resilience score `weighted-probe-success/v1` (the LitmusChaos and
+  Harness model), with weights 0-10. A fault that never injected, or
+  could not be removed, scores 0. A score model change is a new
+  regression baseline.
+- The gate refuses to inject when the baseline already breaches an SLO,
+  and can require a minimum score.
+- Fault catalog: 12 templates with what each exercises and how to
+  harden against it. `network-delay` and `network-loss` can target the
+  traffic towards one service.
+- `discover`: nine static resilience checks, a dependency map, and a
+  starter `chaos.yaml`. Kustomizations and directories are accepted
+  everywhere.
+- Reports name what broke, the likely cause in the manifests, and the
+  fixes, and include JUnit XML.
+- `examples/shop`: a two-service application with timeouts, retries,
+  a circuit breaker, a fallback, and graceful shutdown, plus a fragile
+  overlay. CI requires the hardened build to pass and the fragile build
+  to fail with every fault injected.
+- Chaos Mesh 2.8.10 with a lean install, prepared in parallel with the
+  application. It works on 7.x runner kernels (iptables-nft daemon,
+  ebtables modules), and an uninjected fault no longer counts as
+  success.
+- Self-test matrix: nginx, shop, shop-fragile, and catalog (every
+  template must inject and be removed).
+- k3s and kubectl v1.36.8, k3d v5.9.0, Helm v3.22.2.
+
 ## Future
+
+- HTTP-level faults that do not route kubelet probes through a proxy
+  (for example a service-mesh fault filter when a mesh is present).
 
 - First-class LitmusChaos via the operator's `ChaosEngine` CR (Helm
   install of `litmus-operator`, status watched on `ChaosResult`).

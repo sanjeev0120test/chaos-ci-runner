@@ -48,26 +48,34 @@ def test_success_that_stays_down_does_not_count_as_returned() -> None:
     assert success.recovery == 70
 
 
-def test_p99_that_stays_high_does_not_count_as_returned() -> None:
+def test_latency_that_stays_high_does_not_count_as_returned() -> None:
     checks = assess_recovery(
         [
             _http("baseline", ok=100, fail=0, latency_ms=40),
             _http("recovery", ok=100, fail=0, latency_ms=200),
         ]
     )
-    latency = next(c for c in checks if c.metric == "latency_p99_ms")
+    latency = next(c for c in checks if c.metric == "latency_p50_ms")
     assert latency.returned is False
 
 
-def test_small_p99_jitter_still_counts_as_returned() -> None:
+def test_small_latency_jitter_still_counts_as_returned() -> None:
     checks = assess_recovery(
         [
             _http("baseline", ok=100, fail=0, latency_ms=40),
             _http("recovery", ok=100, fail=0, latency_ms=80),
         ]
     )
-    latency = next(c for c in checks if c.metric == "latency_p99_ms")
+    latency = next(c for c in checks if c.metric == "latency_p50_ms")
     assert latency.returned is True
+
+
+def test_one_slow_request_in_a_short_window_is_not_a_failed_return() -> None:
+    recovery = _http("recovery", ok=23, fail=0, latency_ms=4)
+    recovery.samples.append(ProbeSample(ok=True, latency_ms=184, status=200))
+    checks = assess_recovery([_http("baseline", ok=25, fail=0, latency_ms=5), recovery])
+    assert recovery.latency_p99_ms == 184
+    assert all(c.returned for c in checks)
 
 
 def test_prometheus_success_must_come_back() -> None:
