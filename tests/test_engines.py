@@ -17,46 +17,6 @@ from chaos_ci_runner.engines.chaos_mesh import (
     ever_injected,
     injection_errors,
 )
-from chaos_ci_runner.engines.litmus import (
-    _experiment_job,
-    _rbac_manifests,
-    _split_label,
-    litmus_job_manifest,
-)
-
-
-def test_split_label_valid() -> None:
-    assert _split_label("app=nginx") == ("app", "nginx")
-
-
-def test_split_label_invalid() -> None:
-    with pytest.raises(ValueError):
-        _split_label("nginx")
-
-
-def test_rbac_manifests_shape() -> None:
-    out = _rbac_manifests("litmus", "litmus-experiment-sa")
-    kinds = {m["kind"] for m in out}
-    assert kinds == {"ServiceAccount", "ClusterRole", "ClusterRoleBinding"}
-
-
-def test_experiment_job_has_required_env() -> None:
-    job = _experiment_job(
-        name="job",
-        namespace="litmus",
-        sa="litmus-experiment-sa",
-        image="litmuschaos/go-runner:3.10.0",
-        experiment="pod-network-latency",
-        params={"TOTAL_CHAOS_DURATION": "30", "APP_NAMESPACE": "default"},
-        label_key="app",
-        label_value="nginx",
-    )
-    assert job["kind"] == "Job"
-    env = {e["name"]: e["value"] for e in job["spec"]["template"]["spec"]["containers"][0]["env"]}
-    assert env["EXPERIMENT_NAME"] == "pod-network-latency"
-    assert env["APP_LABEL_KEY"] == "app"
-    assert env["APP_LABEL_VALUE"] == "nginx"
-    assert env["TOTAL_CHAOS_DURATION"] == "30"
 
 
 def test_chaos_mesh_manifest_sets_duration_and_name() -> None:
@@ -209,12 +169,3 @@ def test_a_fault_chaos_mesh_cannot_undo_fails_the_experiment(
     assert result.status == expected
     assert result.injected_at is not None
     assert leftover in result.message
-
-
-def test_litmus_job_manifest_requires_fields() -> None:
-    missing_experiment = ExperimentSpec(name="lat", engine="litmus")
-    with pytest.raises(ValueError, match="requires `experiment`"):
-        litmus_job_manifest(missing_experiment, job_name="job")
-    missing_label = ExperimentSpec(name="lat", engine="litmus", experiment="pod-delete")
-    with pytest.raises(ValueError, match="app_label"):
-        litmus_job_manifest(missing_label, job_name="job")

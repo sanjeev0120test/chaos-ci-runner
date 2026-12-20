@@ -240,6 +240,65 @@ def test_recommendations_name_what_broke_the_likely_cause_and_the_fix() -> None:
     assert rpt.to_dict()["recommendations"][0]["findings"][0]["workload"] == "Deployment/api"
 
 
+TWO_REPLICAS = """
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: inventory, namespace: shop}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: inventory}}
+  template:
+    metadata: {labels: {app: inventory}}
+    spec:
+      containers:
+        - name: inventory
+          image: "python:3.13-alpine"
+          readinessProbe: {httpGet: {path: /readyz, port: 8080}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: inventory, namespace: shop}
+spec: {selector: {app: inventory}, ports: [{port: 8080}]}
+"""
+
+
+def test_node_drain_and_litmus_failures_get_advice_and_causes() -> None:
+    import yaml
+
+    from chaos_ci_runner.analysis import ExperimentImpact, ProbeImpact, recommend
+    from chaos_ci_runner.config import ExperimentSpec
+    from chaos_ci_runner.discover import discover
+
+    drain = ExperimentSpec(name="drain", template="node-drain", selector={"app": "inventory"})
+    drain.expand_template("shop")
+    delete = ExperimentSpec(
+        name="delete", engine="litmus", experiment="pod-delete", app_label="app=inventory"
+    )
+    broken = ProbeImpact(
+        probe="checkout",
+        kind="http",
+        samples=40,
+        failures=10,
+        availability_pct=75.0,
+        slo_availability_pct=99.0,
+        latency_p99_ms=40.0,
+        slo_latency_p99_ms=500.0,
+        recovered=True,
+        time_to_recover_s=3.0,
+    )
+    impacts = [
+        ExperimentImpact("drain", "succeeded", 10, 0, 10, [broken]),
+        ExperimentImpact("delete", "succeeded", 10, 10, 20, [broken]),
+    ]
+    static = discover(list(yaml.safe_load_all(TWO_REPLICAS)), namespace="shop")
+    by_name = {r.experiment: r for r in recommend(impacts, [drain, delete], static)}
+    assert by_name["drain"].fault == "node-drain"
+    assert {f.id for f in by_name["drain"].findings} == {"CCR006", "CCR007", "CCR009"}
+    assert any("PodDisruptionBudget" in a for a in by_name["drain"].actions)
+    assert by_name["delete"].fault == "pod-kill"
+    assert {f.id for f in by_name["delete"].findings} == {"CCR009"}
+
+
 def test_junit_has_a_case_per_experiment_and_the_gate(tmp_path: Path) -> None:
     import xml.etree.ElementTree as ET
 

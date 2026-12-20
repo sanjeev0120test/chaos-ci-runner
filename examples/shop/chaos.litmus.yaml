@@ -1,0 +1,51 @@
+# The hardened shop under LitmusChaos experiments from ChaosHub, run by the
+# Litmus operator. Same SLO as chaos.yaml.
+#
+#   inventory-pod-delete      pod-delete: the operator's own experiment pod
+#                             deletes inventory pods
+#   inventory-container-kill  container-kill: a helper pod stops the container
+#                             through the node's containerd socket
+#
+# Litmus's network experiments are not used: they cannot be limited to
+# traffic towards one service without a service mesh, so they would delay
+# inventory's own kubelet probes as well (see chaos.yaml for the Chaos Mesh
+# equivalent with `to`).
+cluster:
+  port_mappings:
+    - "30081:30081@server:0"
+
+target:
+  manifest: ./k8s
+  namespace: shop
+  ready_timeout_s: 90
+
+steady_state:
+  hypothesis: >
+    Checkout keeps answering 200 within 500 ms while Litmus deletes
+    inventory pods and kills the inventory container.
+  http_probes:
+    - name: checkout
+      url: http://localhost:30081/checkout?sku=sku-1
+      success_rate_pct: 99
+      latency_p99_ms: 500
+      timeout_ms: 2000
+      duration_s: 5
+      interval_ms: 200
+
+experiments:
+  - name: inventory-pod-delete
+    engine: litmus
+    experiment: pod-delete
+    app_label: app=inventory
+    duration_s: 10
+
+  - name: inventory-container-kill
+    engine: litmus
+    experiment: container-kill
+    app_label: app=inventory
+    duration_s: 10
+
+gate:
+  tier: standard
+  recovery_timeout_s: 20
+  min_resilience_score: 90

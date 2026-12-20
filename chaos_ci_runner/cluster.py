@@ -46,12 +46,9 @@ def up(
     wait_timeout_s: int = 180,
     api_port: int = 0,
     port_mappings: list[str] | None = None,
+    agents: int = 0,
 ) -> Cluster:
-    """Create a single-node k3d cluster and return a Cluster handle.
-
-    Parameters mirror the most common knobs we need; further options can
-    be added without breaking callers.
-    """
+    """Create a k3d cluster (one server, `agents` workers) and return a handle."""
     require("k3d")
     require("kubectl")
 
@@ -75,10 +72,12 @@ def up(
     ]
     if api_port:
         args.extend(["--api-port", str(api_port)])
+    if agents:
+        args.extend(["--agents", str(agents)])
     for mapping in port_mappings or []:
         args.extend(["--port", mapping])
 
-    log.info("creating k3d cluster '%s'", cluster_name)
+    log.info("creating k3d cluster '%s' with %d agent(s)", cluster_name, agents)
     t0 = time.time()
     cluster = Cluster(name=cluster_name, kubeconfig=kubeconfig_path)
     try:
@@ -93,7 +92,7 @@ def up(
                 str(kubeconfig_path),
             ]
         )
-        _wait_for_nodes(cluster, timeout_s=wait_timeout_s)
+        _wait_for_nodes(cluster, expected=1 + agents, timeout_s=wait_timeout_s)
     except Exception:
         log.exception("cluster '%s' failed to become ready; deleting it", cluster_name)
         down(cluster)
@@ -116,7 +115,13 @@ def down(cluster: Cluster) -> None:
             cluster.kubeconfig.parent.rmdir()
 
 
-def _wait_for_nodes(cluster: Cluster, *, timeout_s: int) -> None:
+def nodes_ready(listing: str, expected: int) -> bool:
+    """`kubectl get nodes --no-headers` shows `expected` nodes, all Ready."""
+    statuses = [line.split()[1] for line in listing.splitlines() if len(line.split()) > 1]
+    return len(statuses) >= expected and all(s == "Ready" for s in statuses)
+
+
+def _wait_for_nodes(cluster: Cluster, *, expected: int, timeout_s: int) -> None:
     deadline = time.time() + timeout_s
     last_err = ""
     while time.time() < deadline:
@@ -126,8 +131,8 @@ def _wait_for_nodes(cluster: Cluster, *, timeout_s: int) -> None:
             check=False,
             timeout=15,
         )
-        if result.returncode == 0 and " Ready " in f" {result.stdout} ".replace("\t", " "):
+        if result.returncode == 0 and nodes_ready(result.stdout, expected):
             return
         last_err = result.stderr or result.stdout
         time.sleep(2)
-    raise TimeoutError(f"nodes did not become Ready within {timeout_s}s: {last_err}")
+    raise TimeoutError(f"{expected} node(s) did not become Ready within {timeout_s}s: {last_err}")

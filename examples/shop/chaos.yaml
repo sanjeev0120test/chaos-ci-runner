@@ -6,6 +6,8 @@
 #   inventory-slow       per-attempt timeout + breaker  (2s delay, inventory -> api only)
 #   inventory-outage     fallback + readiness that does not depend on inventory
 #                        (pod-failure on every inventory pod)
+#   inventory-node-drain replicas on two nodes, PodDisruptionBudget, graceful
+#                        shutdown (cordon + drain the node running inventory)
 #
 # The dependency faults are network and pod faults rather than HTTPChaos:
 # HTTPChaos proxies the kubelet's probes too, which restarts the target
@@ -14,6 +16,7 @@
 # The hardened shop in ./k8s passes. chaos.fragile.yaml runs the same
 # experiments against ./fragile, which lacks those patterns, and fails.
 cluster:
+  agents: 1
   port_mappings:
     - "30081:30081@server:0"
 
@@ -28,8 +31,9 @@ target:
 steady_state:
   hypothesis: >
     Checkout keeps answering 200 within 500 ms while an inventory pod
-    crashes, an api pod is evicted, inventory stalls, and inventory is
-    down. Answers may be marked degraded; they may not fail.
+    crashes, an api pod is evicted, inventory stalls, inventory is down,
+    and the node running inventory is drained. Answers may be marked
+    degraded; they may not fail.
   http_probes:
     - name: checkout
       url: http://localhost:30081/checkout?sku=sku-1
@@ -61,6 +65,12 @@ experiments:
     template: pod-failure
     selector: { app: inventory }
     args: { mode: all }
+    duration_s: 8
+
+  # Last: evicted pods stay on the other node after the uncordon.
+  - name: inventory-node-drain
+    template: node-drain
+    selector: { app: inventory }
     duration_s: 8
 
 gate:

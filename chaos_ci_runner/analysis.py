@@ -27,8 +27,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
-from chaos_ci_runner.catalog import fault_for
+from chaos_ci_runner.catalog import FAULTS, LITMUS_EQUIVALENTS, Fault, fault_for
 from chaos_ci_runner.config import ExperimentSpec, HttpProbeSpec, PrometheusProbeSpec
 from chaos_ci_runner.discover import Discovery, Finding, selected_workloads
 from chaos_ci_runner.engines.base import ExperimentResult
@@ -322,6 +323,18 @@ class Recommendation:
 
 
 _POD_LOSS = {"pod-kill", "pod-failure", "container-kill"}
+# A drain loses pods too, and also tests disruption budgets and spread.
+_EXPOSED_BY = {name: _POD_LOSS for name in _POD_LOSS} | {"node-drain": _POD_LOSS | {"node-drain"}}
+
+
+def _fault_and_selector(spec: ExperimentSpec) -> tuple[Fault | None, dict[str, Any]]:
+    """The catalog fault an experiment is, and its Chaos Mesh-shaped pod selector."""
+    if spec.engine == "litmus":
+        fault = FAULTS.get(LITMUS_EQUIVALENTS.get(spec.experiment or "", ""))
+        key, _, value = (spec.app_label or "").partition("=")
+        return fault, {"labelSelectors": {key.strip(): value.strip()}} if value else {}
+    fault = fault_for(spec.kind or "PodChaos", spec.spec, spec.template)
+    return fault, (spec.spec or {}).get("selector") or {}
 
 
 def recommend(
@@ -343,9 +356,7 @@ def recommend(
         if not impact.executed or impact.verdict != "fail":
             continue
         spec = by_name.get(impact.experiment)
-        fault = None
-        if spec is not None and spec.engine == "chaos-mesh":
-            fault = fault_for(spec.kind or "PodChaos", spec.spec, spec.template)
+        fault, selector = _fault_and_selector(spec) if spec is not None else (None, {})
         label = fault.name if fault else (spec.kind or spec.experiment or "") if spec else ""
         rec = Recommendation(
             experiment=impact.experiment,
@@ -354,12 +365,9 @@ def recommend(
             broke=[line for p in impact.probes for line in p.failed()],
             actions=list(fault.hardening) if fault else [],
         )
-        if fault and discovery and spec and spec.spec:
-            hit = {
-                w.ref
-                for w in selected_workloads(spec.spec.get("selector") or {}, discovery.workloads)
-            }
-            exposed = _POD_LOSS if fault.name in _POD_LOSS else {fault.name}
+        if fault and discovery and selector:
+            hit = {w.ref for w in selected_workloads(selector, discovery.workloads)}
+            exposed = _EXPOSED_BY.get(fault.name, {fault.name})
             rec.findings = [
                 f for f in discovery.findings if f.workload in hit and f.exposed_by in exposed
             ]
