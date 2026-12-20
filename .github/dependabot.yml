@@ -2,6 +2,10 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     schedule:
       interval: weekly
     cooldown:
@@ -12,6 +16,10 @@ updates:
           - "version-update:semver-major"
   - package-ecosystem: pip
     directory: /
+    groups:
+      pip:
+        patterns:
+          - "*"
     schedule:
       interval: weekly
     cooldown:
@@ -23,6 +31,10 @@ updates:
 
   - package-ecosystem: docker
     directory: /
+    groups:
+      docker:
+        patterns:
+          - "*"
     schedule:
       interval: weekly
     cooldown:
