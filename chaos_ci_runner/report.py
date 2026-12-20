@@ -6,11 +6,14 @@ The Markdown is tuned for posting on a GitHub PR or as a step summary.
 from __future__ import annotations
 
 import json
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from chaos_ci_runner import __version__
-from chaos_ci_runner.analysis import ExperimentImpact
+from chaos_ci_runner.analysis import ExperimentImpact, Recommendation
+from chaos_ci_runner.discover import Discovery
 from chaos_ci_runner.engines.base import ExperimentResult
 from chaos_ci_runner.gate import GateOutcome
 from chaos_ci_runner.probes import ProbeWindow
@@ -34,6 +37,8 @@ class RunReport:
     tier: str = "standard"
     max_score_drop: float = 5.0
     impacts: list[ExperimentImpact] = field(default_factory=list)
+    recommendations: list[Recommendation] = field(default_factory=list)
+    static: Discovery | None = None
 
     @property
     def duration_s(self) -> float:
@@ -66,6 +71,8 @@ class RunReport:
             ],
             "probes": [w.to_dict() for w in self.probe_windows],
             "analysis": [i.to_dict() for i in self.impacts],
+            "recommendations": [r.to_dict() for r in self.recommendations],
+            "static": self.static.to_dict() if self.static else None,
             "gate": self.gate.to_dict(),
             "score": self.score.to_dict() if self.score else None,
             "hypothesis": self.hypothesis,
@@ -153,6 +160,87 @@ def _impact_lines(impacts: list[ExperimentImpact]) -> list[str]:
     return lines
 
 
+def _recommendation_lines(recs: list[Recommendation]) -> list[str]:
+    lines = ["", "### What to harden"]
+    for rec in recs:
+        head = f"**`{md_cell(rec.experiment)}`**"
+        if rec.fault:
+            exercises = f": {rec.exercises}" if rec.exercises else ""
+            head += f" (`{md_cell(rec.fault)}`{exercises})"
+        lines.extend(["", head, ""])
+        if rec.broke:
+            lines.append(f"- broke: {'; '.join(rec.broke)}")
+        for f in rec.findings:
+            lines.append(f"- likely cause, {f.id} on `{md_cell(f.workload)}`: {f.message}")
+        for action in rec.actions:
+            lines.append(f"- [ ] {action}")
+    return lines
+
+
+def render_junit(report: RunReport) -> str:
+    """JUnit XML: one test case per experiment and one for the gate.
+
+    CI systems (GitHub test reporters, GitLab, Jenkins, Azure DevOps) show
+    these next to unit tests, so a resilience failure reads like a test
+    failure with the broken SLO as the message.
+    """
+    results = {e.name: e for e in report.experiments}
+    suite = ET.Element(
+        "testsuite",
+        name=f"chaos-ci-runner {report.config_path}",
+        timestamp=datetime.fromtimestamp(report.started_at, UTC).isoformat(timespec="seconds"),
+        time=f"{report.duration_s:.3f}",
+    )
+    recs = {r.experiment: r for r in report.recommendations}
+    failures = skipped = 0
+    for impact in report.impacts:
+        result = results.get(impact.experiment)
+        case = ET.SubElement(
+            suite,
+            "testcase",
+            classname="chaos.experiment",
+            name=impact.experiment,
+            time=f"{result.duration_s if result else 0.0:.3f}",
+        )
+        if impact.verdict == "skipped":
+            skipped += 1
+            ET.SubElement(case, "skipped", message=result.message if result else "")
+        elif impact.verdict == "fail":
+            failures += 1
+            if not impact.executed:
+                message = f"fault not injected: {result.message if result else impact.status}"
+                detail = message
+            else:
+                broke = [line for p in impact.probes for line in p.failed()]
+                message = "; ".join(broke)
+                rec = recs.get(impact.experiment)
+                detail = "\n".join(broke + (["", "harden:", *rec.actions] if rec else []))
+            node = ET.SubElement(case, "failure", message=message, type="resilience")
+            node.text = detail
+    gate = ET.SubElement(suite, "testcase", classname="chaos.gate", name="gate")
+    if not report.gate.passed:
+        failures += 1
+        node = ET.SubElement(
+            gate, "failure", message="; ".join(report.gate.reasons) or "gate failed", type="gate"
+        )
+        node.text = "\n".join(report.gate.reasons)
+    suite.set("tests", str(len(report.impacts) + 1))
+    suite.set("failures", str(failures))
+    suite.set("skipped", str(skipped))
+    suite.set("errors", "0")
+    root = ET.Element("testsuites")
+    root.append(suite)
+    ET.indent(root)
+    return ET.tostring(root, encoding="unicode", xml_declaration=True) + "\n"
+
+
+def write_junit(report: RunReport, path: str | Path) -> Path:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(render_junit(report), encoding="utf-8")
+    return p
+
+
 def render_markdown(report: RunReport) -> str:
     g = report.gate
     verdict = "PASS" if g.passed else "FAIL"
@@ -183,6 +271,21 @@ def render_markdown(report: RunReport) -> str:
 
     if report.impacts:
         lines.extend(_impact_lines(report.impacts))
+
+    if report.recommendations:
+        lines.extend(_recommendation_lines(report.recommendations))
+
+    if report.static and report.static.findings:
+        lines.append("")
+        lines.append("### Static resilience findings")
+        lines.append("")
+        lines.append("| id | severity | workload | finding | exposed by |")
+        lines.append("|---|---|---|---|---|")
+        for f in report.static.findings:
+            lines.append(
+                f"| {f.id} | {f.severity} | `{md_cell(f.workload)}` | {md_cell(f.message)} | "
+                f"{md_cell(f.exposed_by or '-')} |"
+            )
 
     if g.recovery:
         lines.append("")

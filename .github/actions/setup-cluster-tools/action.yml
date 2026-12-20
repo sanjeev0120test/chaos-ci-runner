@@ -17,7 +17,7 @@ inputs:
   kernel-modules:
     description: Space-separated kernel modules to load on the runner. Empty skips the step.
     required: false
-    default: sch_netem sch_tbf sch_prio cls_basic em_ipset ip_set ip_set_hash_net xt_set xt_TPROXY xt_socket
+    default: sch_netem sch_tbf sch_prio cls_basic em_ipset ip_set ip_set_hash_net xt_set xt_TPROXY xt_socket ebtables ebtable_broute ebt_redirect
 
 runs:
   using: composite

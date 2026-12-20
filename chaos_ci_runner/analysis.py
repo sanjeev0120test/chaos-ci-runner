@@ -28,7 +28,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from chaos_ci_runner.catalog import fault_for
 from chaos_ci_runner.config import ExperimentSpec, HttpProbeSpec, PrometheusProbeSpec
+from chaos_ci_runner.discover import Discovery, Finding, selected_workloads
 from chaos_ci_runner.engines.base import ExperimentResult
 from chaos_ci_runner.probes import ProbeSample, ProbeWindow, percentile, recovery_streak
 
@@ -100,6 +102,25 @@ class ProbeImpact:
             checks.append(("latency_p99", latency))
         checks.append(("recovered", self.recovered))
         return checks
+
+    def failed(self) -> list[str]:
+        """One line per assertion that did not hold, with the measured value."""
+        out = []
+        if not self.availability_met:
+            out.append(
+                f"{self.probe} availability {self.availability_pct:.1f}% "
+                f"(SLO {self.slo_availability_pct:g}%)"
+            )
+        if self.latency_met is False:
+            p99 = (
+                "no successful request"
+                if self.latency_p99_ms is None
+                else (f"{self.latency_p99_ms:.0f} ms")
+            )
+            out.append(f"{self.probe} p99 {p99} (SLO {self.slo_latency_p99_ms:g} ms)")
+        if not self.recovered:
+            out.append(f"{self.probe} did not recover after the fault was removed")
+        return out
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -276,3 +297,71 @@ def analyze(
             elif window.kind == "prometheus" and window.probe in prom_specs:
                 impact.probes.append(_prom_impact(prom_specs[window.probe], samples))
     return impacts
+
+
+@dataclass
+class Recommendation:
+    """What to harden after a fault the service did not withstand."""
+
+    experiment: str
+    fault: str
+    exercises: str
+    broke: list[str]
+    actions: list[str]
+    findings: list[Finding] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "experiment": self.experiment,
+            "fault": self.fault,
+            "exercises": self.exercises,
+            "broke": self.broke,
+            "actions": self.actions,
+            "findings": [f.to_dict() for f in self.findings],
+        }
+
+
+_POD_LOSS = {"pod-kill", "pod-failure", "container-kill"}
+
+
+def recommend(
+    impacts: Sequence[ExperimentImpact],
+    specs: Sequence[ExperimentSpec],
+    discovery: Discovery | None = None,
+) -> list[Recommendation]:
+    """Hardening steps for each injected fault whose assertions failed.
+
+    Steps come from the fault catalog. When the target manifests were
+    scanned, static findings on the workloads the fault hit that the same
+    kind of fault exposes are attached: they are the likely cause.
+    Experiments that never injected are left out; that is a tooling
+    problem, not a resilience one, and the experiments table says why.
+    """
+    by_name = {s.name: s for s in specs}
+    out: list[Recommendation] = []
+    for impact in impacts:
+        if not impact.executed or impact.verdict != "fail":
+            continue
+        spec = by_name.get(impact.experiment)
+        fault = None
+        if spec is not None and spec.engine == "chaos-mesh":
+            fault = fault_for(spec.kind or "PodChaos", spec.spec, spec.template)
+        label = fault.name if fault else (spec.kind or spec.experiment or "") if spec else ""
+        rec = Recommendation(
+            experiment=impact.experiment,
+            fault=label,
+            exercises=fault.exercises if fault else "",
+            broke=[line for p in impact.probes for line in p.failed()],
+            actions=list(fault.hardening) if fault else [],
+        )
+        if fault and discovery and spec and spec.spec:
+            hit = {
+                w.ref
+                for w in selected_workloads(spec.spec.get("selector") or {}, discovery.workloads)
+            }
+            exposed = _POD_LOSS if fault.name in _POD_LOSS else {fault.name}
+            rec.findings = [
+                f for f in discovery.findings if f.workload in hit and f.exposed_by in exposed
+            ]
+        out.append(rec)
+    return out

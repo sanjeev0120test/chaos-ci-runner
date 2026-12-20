@@ -46,13 +46,23 @@ HELM_VALUES = {
 }
 
 # The chaos-daemon image selects iptables-legacy, which needs the ip_tables
-# kernel module. Recent kernels ship without it (GitHub's ubuntu-latest on
-# 7.0 does), and then every NetworkChaos and HTTPChaos fails to inject.
-# nf_tables is present on every kernel k3s supports.
-NFT_WRAPPER = (
-    "update-alternatives --set iptables /usr/sbin/iptables-nft >/dev/null"
-    " && update-alternatives --set ip6tables /usr/sbin/ip6tables-nft >/dev/null"
-    ' && exec "$0" "$@"'
+# kernel module, and HTTPChaos's proxy calls ebtables-legacy for the broute
+# table. Recent kernels can lack both (GitHub's ubuntu-latest on 7.0 does),
+# and the daemon cannot modprobe from inside a k3d node. Then every
+# NetworkChaos and HTTPChaos fails to inject. nf_tables is on every kernel
+# k3s supports, so iptables moves to it, and ebtables-legacy is pointed at
+# ebtables-nft when the legacy broute table is missing but the nft one works.
+NFT_WRAPPER = " && ".join(
+    [
+        "update-alternatives --set iptables /usr/sbin/iptables-nft >/dev/null",
+        "update-alternatives --set ip6tables /usr/sbin/ip6tables-nft >/dev/null",
+        "{ ebtables-legacy -t broute -L >/dev/null 2>&1"
+        " || ! ebtables-nft -t broute -L >/dev/null 2>&1"
+        " || { rm -f /usr/sbin/ebtables-legacy"
+        " && printf '#!/bin/sh\\nexec /usr/sbin/ebtables-nft \"$@\"\\n' > /usr/sbin/ebtables-legacy"
+        " && chmod +x /usr/sbin/ebtables-legacy; }; }",
+        'exec "$0" "$@"',
+    ]
 )
 
 DEFAULT_KIND = "PodChaos"
@@ -73,6 +83,11 @@ def injection_errors(obj: dict[str, Any]) -> list[str]:
         if failed:
             errors.append(f"{rec.get('id', '?')}: {failed[-1].get('message', '').strip()}")
     return errors
+
+
+def any_injected(obj: dict[str, Any]) -> bool:
+    """At least one target was injected, so there is a fault to undo."""
+    return any((r.get("injectedCount") or 0) > 0 for r in _records(obj))
 
 
 def ever_injected(obj: dict[str, Any]) -> bool:
@@ -339,7 +354,8 @@ class ChaosMeshEngine:
                 )
                 log.warning("[chaos-mesh] %s", message)
         finally:
-            leftover = self._remove(cluster, kind, manifest_name)
+            applied = injected_at is not None or any_injected(last_obj)
+            leftover = self._remove(cluster, kind, manifest_name, applied=applied)
         if leftover:
             log.warning("[chaos-mesh] %s", leftover)
             message = f"{message}; {leftover}" if message else leftover
@@ -354,13 +370,14 @@ class ChaosMeshEngine:
             injected_at=injected_at,
         )
 
-    def _remove(self, cluster: Cluster, kind: str, name: str) -> str:
+    def _remove(self, cluster: Cluster, kind: str, name: str, *, applied: bool) -> str:
         """Delete the experiment and wait for Chaos Mesh to undo the fault.
 
         The finalizer holds the object until every target is recovered. If
         that does not happen in time the finalizer is force-cleaned so the
         run and teardown are not blocked, and the returned warning says the
-        fault may still be in place.
+        fault may still be in place. A fault that was never applied gets a
+        short wait: there is nothing to undo.
         """
         target = [f"{kind}/{name}", "-n", CHAOS_MESH_NAMESPACE]
         run(
@@ -369,7 +386,16 @@ class ChaosMeshEngine:
             check=False,
             timeout=30,
         )
-        if self._gone(cluster, target, RECOVERY_TIMEOUT_S):
+        if self._gone(cluster, target, RECOVERY_TIMEOUT_S if applied else 5):
+            return ""
+        if not applied:
+            run(
+                ["kubectl", "annotate", *target, FORCE_CLEAN_ANNOTATION, "--overwrite"],
+                env=cluster.env,
+                check=False,
+                timeout=30,
+            )
+            self._gone(cluster, target, 15)
             return ""
         run(
             ["kubectl", "annotate", *target, FORCE_CLEAN_ANNOTATION, "--overwrite"],

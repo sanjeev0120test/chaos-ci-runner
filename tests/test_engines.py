@@ -7,6 +7,7 @@ import pytest
 from chaos_ci_runner.config import ExperimentSpec
 from chaos_ci_runner.engines.chaos_mesh import (
     NFT_WRAPPER,
+    any_injected,
     chaos_mesh_manifest,
     chaos_mesh_terminal_status,
     daemon_nft_patch,
@@ -128,6 +129,8 @@ def test_ever_injected_needs_every_target() -> None:
     assert not ever_injected(obj(1, 0))
     assert not ever_injected(obj())
     assert not ever_injected({})
+    assert any_injected(obj(1, 0))
+    assert not any_injected(obj(0, 0))
 
 
 def test_daemon_patch_wraps_the_command_once() -> None:

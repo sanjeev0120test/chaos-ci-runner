@@ -155,6 +155,17 @@ def _selects(selector: dict[str, str], labels: dict[str, str]) -> bool:
     return bool(selector) and all(labels.get(k) == v for k, v in selector.items())
 
 
+def selected_workloads(selector: dict[str, Any], workloads: Iterable[Workload]) -> list[Workload]:
+    """Workloads whose pods a Chaos Mesh selector (namespaces + labelSelectors) picks."""
+    namespaces = selector.get("namespaces") or []
+    labels = _labels(selector.get("labelSelectors"))
+    return [
+        w
+        for w in workloads
+        if (not namespaces or w.namespace in namespaces) and _selects(labels, w.pod_labels)
+    ]
+
+
 def _parse(
     objects: Iterable[dict[str, Any]], default_namespace: str
 ) -> tuple[list[Workload], list[Service], list[dict[str, Any]], dict[str, int]]:

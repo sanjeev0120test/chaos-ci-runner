@@ -149,3 +149,114 @@ def test_write_json_and_markdown(tmp_path: Path) -> None:
     data = json.loads(j.read_text(encoding="utf-8"))
     assert data["gate"]["passed"] is True
     assert data["experiments"][0]["name"] == "kill"
+
+
+FRAGILE = """
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api, namespace: shop}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      containers: [{name: api, image: "python:3.13-alpine"}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: api, namespace: shop}
+spec: {selector: {app: api}, ports: [{port: 80}]}
+"""
+
+
+def _failed_run() -> RunReport:
+    import yaml
+
+    from chaos_ci_runner.analysis import ExperimentImpact, ProbeImpact, recommend
+    from chaos_ci_runner.config import ExperimentSpec
+    from chaos_ci_runner.discover import discover
+
+    specs = [
+        ExperimentSpec(name="api-pod-evict", template="pod-kill", selector={"app": "api"}),
+        ExperimentSpec(name="cpu", template="cpu-stress", selector={"app": "api"}),
+        ExperimentSpec(name="never", template="pod-kill", selector={"app": "api"}),
+    ]
+    for spec in specs:
+        spec.expand_template("shop")
+    broken = ProbeImpact(
+        probe="checkout",
+        kind="http",
+        samples=40,
+        failures=15,
+        availability_pct=62.5,
+        slo_availability_pct=99.0,
+        latency_p99_ms=40.0,
+        slo_latency_p99_ms=500.0,
+        recovered=True,
+        time_to_recover_s=3.0,
+    )
+    fine = ProbeImpact(
+        probe="checkout",
+        kind="http",
+        samples=40,
+        failures=0,
+        availability_pct=100.0,
+        slo_availability_pct=99.0,
+        latency_p99_ms=40.0,
+        slo_latency_p99_ms=500.0,
+        recovered=True,
+        time_to_recover_s=0.0,
+    )
+    impacts = [
+        ExperimentImpact("api-pod-evict", "succeeded", 10, 0, 10, [broken]),
+        ExperimentImpact("cpu", "succeeded", 10, 10, 20, [fine]),
+        ExperimentImpact("never", "failed", 10, 20, 30, []),
+    ]
+    rpt = _report(passed=False)
+    rpt.experiments.append(
+        ExperimentResult(
+            "never", "chaos-mesh", 0, 30, "failed", "chaos-mesh stopped before injecting"
+        )
+    )
+    rpt.impacts = impacts
+    rpt.static = discover(list(yaml.safe_load_all(FRAGILE)), namespace="shop")
+    rpt.recommendations = recommend(impacts, specs, rpt.static)
+    return rpt
+
+
+def test_recommendations_name_what_broke_the_likely_cause_and_the_fix() -> None:
+    rpt = _failed_run()
+    (rec,) = rpt.recommendations
+    assert rec.experiment == "api-pod-evict"
+    assert rec.fault == "pod-kill"
+    assert rec.broke == ["checkout availability 62.5% (SLO 99%)"]
+    assert {f.id for f in rec.findings} == {"CCR001", "CCR002", "CCR009"}
+    assert any("2 replicas" in a for a in rec.actions)
+    md = render_markdown(rpt)
+    assert "### What to harden" in md
+    assert "- likely cause, CCR001 on `Deployment/api`" in md
+    assert "### Static resilience findings" in md
+    assert rpt.to_dict()["recommendations"][0]["findings"][0]["workload"] == "Deployment/api"
+
+
+def test_junit_has_a_case_per_experiment_and_the_gate(tmp_path: Path) -> None:
+    import xml.etree.ElementTree as ET
+
+    from chaos_ci_runner.report import write_junit
+
+    path = write_junit(_failed_run(), tmp_path / "junit.xml")
+    suite = ET.parse(path).getroot().find("testsuite")
+    assert suite is not None
+    assert (suite.get("tests"), suite.get("failures"), suite.get("skipped")) == ("4", "3", "0")
+    cases = {c.get("name"): c for c in suite.findall("testcase")}
+    assert set(cases) == {"api-pod-evict", "cpu", "never", "gate"}
+    evict = cases["api-pod-evict"].find("failure")
+    assert evict is not None
+    assert evict.get("message") == "checkout availability 62.5% (SLO 99%)"
+    assert "Run at least 2 replicas" in (evict.text or "")
+    assert cases["cpu"].find("failure") is None
+    never = cases["never"].find("failure")
+    assert never is not None
+    assert never.get("message") == "fault not injected: chaos-mesh stopped before injecting"
+    assert cases["gate"].find("failure").get("message") == "mock breach"

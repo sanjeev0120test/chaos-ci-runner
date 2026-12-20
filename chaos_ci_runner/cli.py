@@ -32,7 +32,8 @@ import yaml
 from rich.console import Console
 
 from chaos_ci_runner import __version__
-from chaos_ci_runner.analysis import analyze
+from chaos_ci_runner import discover as disc
+from chaos_ci_runner.analysis import analyze, recommend
 from chaos_ci_runner.catalog import CHAOS_MESH_KINDS
 from chaos_ci_runner.cluster import Cluster, down, up
 from chaos_ci_runner.config import (
@@ -42,7 +43,6 @@ from chaos_ci_runner.config import (
     namespace_mismatches,
     resolve_manifest,
 )
-from chaos_ci_runner.discover import is_kustomization, load_manifests
 from chaos_ci_runner.engines import ChaosMeshEngine, LitmusEngine
 from chaos_ci_runner.engines.base import (
     ChaosEngine,
@@ -62,7 +62,13 @@ from chaos_ci_runner.probes import (
     wait_for_recovery,
 )
 from chaos_ci_runner.regression import compare_reports
-from chaos_ci_runner.report import RunReport, render_markdown, write_json, write_markdown
+from chaos_ci_runner.report import (
+    RunReport,
+    render_markdown,
+    write_json,
+    write_junit,
+    write_markdown,
+)
 from chaos_ci_runner.score import compute as compute_score
 from chaos_ci_runner.shell import CommandError, ToolMissingError
 from chaos_ci_runner.shell import run as shell_run
@@ -105,7 +111,7 @@ def validate(
     manifest_path = resolve_manifest(config, cfg.target.manifest)
     if manifest_path.exists():
         try:
-            objects = load_manifests(manifest_path)
+            objects = disc.load_manifests(manifest_path)
         except (ToolMissingError, CommandError) as e:
             console.print(f"[yellow]skipped the manifest namespace check:[/yellow] {e}")
             objects = []
@@ -171,8 +177,6 @@ def discover(
     ] = "none",
 ) -> None:
     """Find resilience risks in manifests and propose experiments for them."""
-    from chaos_ci_runner import discover as disc
-
     if fail_on not in ("none", *disc.SEVERITY_RANK):
         console.print(f"[red]unknown --fail-on:[/red] {fail_on}")
         raise typer.Exit(code=2)
@@ -324,6 +328,7 @@ def run(
 
     started_at = time.time()
     cluster: Cluster | None = None
+    static = _static_scan(config, cfg)
     try:
         port_mappings = list(cfg.cluster.port_mappings)
         prom_installer: PrometheusInstaller | None = None
@@ -402,10 +407,13 @@ def run(
             tier=cfg.gate.tier,
             max_score_drop=float(cfg.gate.max_score_drop or 0),
             impacts=impacts,
+            recommendations=recommend(impacts, cfg.experiments, static),
+            static=static,
         )
         json_path = write_json(report, report_dir / "report.json")
         md_path = write_markdown(report, report_dir / "report.md")
-        log.info("wrote %s and %s (score=%.1f)", json_path, md_path, score.score)
+        write_junit(report, report_dir / "junit.xml")
+        log.info("wrote %s, %s and junit.xml (score=%.1f)", json_path, md_path, score.score)
 
         _emit_step_summary(report)
         _print_summary(report)
@@ -506,6 +514,16 @@ def _run_experiments(
     return windows, results
 
 
+def _static_scan(config_path: Path, cfg: ChaosConfig) -> disc.Discovery | None:
+    """Static resilience findings for the target, to explain failed experiments."""
+    try:
+        objects = disc.load_manifests(resolve_manifest(config_path, cfg.target.manifest))
+    except (ToolMissingError, CommandError, OSError, yaml.YAMLError) as e:
+        logging.getLogger("chaos_ci_runner").warning("static scan skipped: %s", e)
+        return None
+    return disc.discover(objects, namespace=cfg.target.namespace)
+
+
 def _prepare(
     cluster: Cluster,
     cfg: ChaosConfig,
@@ -553,7 +571,7 @@ def _build_engines(cfg: ChaosConfig) -> dict[str, ChaosEngine]:
 
 def _apply_target(cluster: Cluster, cfg: ChaosConfig, config_path: Path) -> None:
     manifest_path = resolve_manifest(config_path, cfg.target.manifest)
-    if is_kustomization(manifest_path):
+    if disc.is_kustomization(manifest_path):
         shell_run(["kubectl", "apply", "-k", str(manifest_path)], env=cluster.env, timeout=120)
     elif manifest_path.is_dir():
         shell_run(["kubectl", "apply", "-f", str(manifest_path)], env=cluster.env, timeout=120)
