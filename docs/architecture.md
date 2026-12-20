@@ -127,7 +127,11 @@ evicted pods would have nowhere to go. Then `kubectl cordon`,
 a hold for `duration_s`, and `kubectl uncordon` in a `finally`. A
 drain that a PDB blocks still counts as injected (the node was
 cordoned and drained as far as the PDB allowed), and the message says
-so. A node still cordoned afterwards fails the experiment.
+so. A node still cordoned afterwards fails the experiment. The fault
+ends at the uncordon; the engine then waits (up to 90 s, outside the
+window) for every Deployment in the cluster to be Available again,
+because the drain also moved whatever else ran on that node, chaos
+controllers included.
 
 ## Probes
 

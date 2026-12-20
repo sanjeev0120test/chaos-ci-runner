@@ -27,27 +27,28 @@ The repository ships a two-service shop (`api` calls `inventory`) in two
 builds of the same code. The hardened build uses timeouts, a retry with
 backoff, a circuit breaker, a fallback, readiness that ignores
 dependencies, and graceful shutdown. The fragile build turns those off
-and runs one replica of each service. Both get the same four faults and
-the same SLO: checkout answers 200 within 500 ms p99 for 99% of
-requests. These numbers come from CI
-([run 50613572095](https://github.com/sanjeev0120test/chaos-ci-runner/actions/runs/50613572095)):
+and runs one replica of each service. Both get the same five faults on a
+two-node cluster and the same SLO: checkout answers 200 within 500 ms
+p99 for 99% of requests. These numbers come from CI
+([run 50625684008](https://github.com/sanjeev0120test/chaos-ci-runner/actions/runs/50625684008)):
 
 | Fault (8 s each) | Hardened: availability, p99 | Fragile: availability, p99, time to recover |
 |---|---|---|
-| Kill an inventory pod | 100%, 4 ms | 62.9%, 1017 ms, 3.7 s |
-| Evict an api pod (graceful) | 100%, 11 ms | 97.2%, 4 ms, 2.2 s |
-| Inventory 2 s slower (to api only) | 100%, 349 ms | 37.5%, 1018 ms, 6.1 s |
-| All inventory pods down | 100%, 351 ms | 19.0%, 1008 ms, 9.5 s |
-| **Resilience score / gate** | **100 / pass** | **41.7 / fail** |
+| Kill an inventory pod | 100%, 6 ms | 85.7%, 6 ms, 3.0 s |
+| Evict an api pod (graceful) | 100%, 13 ms | 97.1%, 4 ms, 2.2 s |
+| Inventory 2 s slower (to api only) | 100%, 346 ms | 29.4%, 1009 ms, 7.5 s |
+| All inventory pods down | 100%, 341 ms | 16.7%, 1009 ms, 8.1 s |
+| Drain the node running inventory | 100%, 7 ms | 95.2%, 7 ms, 3.4 s |
+| **Resilience score / gate** | **100 / pass** | **53.3 / fail** |
 
 The fragile report names each broken assertion, the manifest findings
 that explain it (one replica, no preStop hook), and the fixes. CI
 requires the fragile run to fail with every fault injected. Otherwise a
 red result could just mean the tooling broke. The fragile numbers vary
 between runs because they depend on how a restart lines up with the
-probe's samples. Scores from 41.7 to 58.3 have been observed, and every
-run failed all four experiments. The hardened build has scored 100 on
-every run.
+probe's samples. With four faults, scores from 41.7 to 58.3 were
+observed; with five, 53.3 on both runs so far. Every run failed every
+experiment. The hardened build has scored 100 on every run.
 
 ## Contents
 
@@ -117,7 +118,7 @@ every run.
   adapters (Chaos Mesh, the LitmusChaos operator, and plain Kubernetes
   for node drain), all scored by the same model, and nothing touches a
   shared or production cluster.
-- Predictable cost: one scenario takes 1.5 to 2.5 minutes on a standard
+- Predictable cost: one scenario takes 1.5 to 2.6 minutes on a standard
   GitHub-hosted runner, and scenarios run in parallel.
 
 **The team:**
@@ -393,7 +394,7 @@ experiments:
 
 Every Chaos Mesh template is injected and removed on real Chaos Mesh by
 the `catalog` CI scenario; in the run above, all 12 injected within
-0.1–1.2 seconds. `node-drain` runs in the `shop` and `shop-fragile`
+0.2–1.3 seconds. `node-drain` runs in the `shop` and `shop-fragile`
 scenarios on a two-node cluster. It picks a node that runs the target's
 pods (workers before the control plane), cordons it, drains it with
 `kubectl drain` (Eviction API, so PDBs hold), keeps it cordoned for
@@ -526,16 +527,17 @@ the contract is the exit code plus the report files.
 | Workflow | Runs on | What | Measured |
 |---|---|---|---|
 | [`ci`](.github/workflows/ci.yml) (required) | every PR and push | ruff, unit tests, CLI smoke (`catalog`, `validate` of every example, `discover --fail-on low` on the shop) | ~25 s job, ~45 s wall |
-| [`self-test`](.github/workflows/self-test.yml) | runner, example, or workflow changes; every push to `main` | four parallel end-to-end jobs on real k3d + Chaos Mesh | ~2.5 min wall |
+| [`self-test`](.github/workflows/self-test.yml) | runner, example, or workflow changes; every push to `main` | five parallel end-to-end jobs on real k3d with Chaos Mesh or Litmus | ~3 min wall |
 
 The self-test scenarios:
 
 | Scenario | Expectation | Job time |
 |---|---|---|
-| `nginx` | gate passes | 81 s |
-| `shop` | gate passes, score 100 | 109 s |
-| `shop-fragile` | gate **must fail**, with every fault injected | 99 s |
-| `catalog` | all 12 templates inject and are removed | 137 s |
+| `nginx` | gate passes | 83 s |
+| `shop` | gate passes, score 100 (two nodes, five faults including a drain) | 154 s |
+| `shop-fragile` | gate **must fail**, with every fault injected | 150 s |
+| `catalog` | all 12 Chaos Mesh templates inject and are removed | 130 s |
+| `litmus` | hardened shop under Litmus pod-delete and container-kill; gate passes, score 100 | 137 s |
 
 Every scenario fails if any experiment never injected its fault. The
 passing scenarios also run `regression` against the last green run on
@@ -549,6 +551,9 @@ What keeps it fast:
   experiment needs it, and no `helm --wait` (readiness is checked once,
   at the end).
 - Tool binaries are cached per version.
+- The Litmus experiment image is pulled while the application deploys,
+  and a Litmus experiment ends at its final ChaosResult, not after the
+  operator's cleanup.
 - Faults give up after 30 seconds without injection, instead of waiting
   out the whole budget.
 - Scenarios run as a parallel matrix.
@@ -609,10 +614,11 @@ This project handles three problems:
   IPs, so `pod-network-latency` and friends hit all of the target's
   traffic, kubelet probes included. Use the Chaos Mesh templates with
   `to` for dependency faults. Litmus windows are also longer than
-  `duration_s`: an experiment ends after Litmus has checked that the
-  targets recovered (about 15–20 s for a 10 s pod-delete), so its
-  samples are spread over more healthy time than a Chaos Mesh fault of
-  the same duration.
+  `duration_s`: Litmus repeats the fault every `CHAOS_INTERVAL` and
+  checks that the targets recovered before it writes the result. In CI,
+  a 10 s experiment had a 22–25 s window from the first injection to
+  recovery, against 8–10 s for an 8 s Chaos Mesh fault, so the same
+  number of failed requests weighs less.
 - **The score summarizes the probes you write.** A run with weak probes
   scores high. `discover`'s starter config says so in its header.
 

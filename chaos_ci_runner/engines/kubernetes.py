@@ -127,7 +127,29 @@ class KubernetesEngine:
                 status = "failed"
                 left = f"{node} left cordoned: {uncordon.stderr.strip()}"
                 message = f"{message}; {left}" if message else left
-        return self._result(exp, started, status, message, {"node": node}, injected_at)
+        result = self._result(exp, started, status, message, {"node": node}, injected_at)
+        # The drain also evicted whatever else ran on the node, chaos
+        # controllers included; the next fault needs them back.
+        settle = run(
+            [
+                "kubectl",
+                "wait",
+                "--for=condition=Available",
+                "deployment",
+                "--all",
+                "--all-namespaces",
+                f"--timeout={DRAIN_TIMEOUT_S}s",
+            ],
+            env=cluster.env,
+            check=False,
+            timeout=DRAIN_TIMEOUT_S + 30,
+        )
+        if settle.returncode != 0:
+            log.warning(
+                "[kubernetes] deployments not all available after the drain: %s",
+                (settle.stderr or settle.stdout).strip(),
+            )
+        return result
 
     def _items(self, cluster: Cluster, what: list[str]) -> list[dict[str, Any]]:
         res = run(["kubectl", "get", *what, "-o", "json"], env=cluster.env, timeout=30)

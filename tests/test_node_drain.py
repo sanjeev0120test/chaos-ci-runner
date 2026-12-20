@@ -101,8 +101,9 @@ def test_cordons_drains_holds_and_uncordons(monkeypatch) -> None:
         SimpleNamespace(env={}), _drain_exp()
     )
     verbs = [c[1] for c in calls if c[1] != "get"]
-    assert verbs == ["cordon", "drain", "uncordon"]
-    assert all(c[2] == "agent-0" for c in calls if c[1] != "get")
+    assert verbs == ["cordon", "drain", "uncordon", "wait"]
+    assert all(c[2] == "agent-0" for c in calls if c[1] in ("cordon", "drain", "uncordon"))
+    assert "--all-namespaces" in calls[-1]
     assert ["kubectl", "get", "pods", "-n", "shop", "-l", "app=inventory", "-o", "json"] in calls
     assert result.status == "succeeded"
     assert result.injected_at is not None
@@ -118,7 +119,8 @@ def test_a_drain_blocked_by_a_disruption_budget_still_counts_as_injected(monkeyp
     )
     assert result.status == "succeeded"
     assert "drain incomplete" in result.message
-    assert [c[1] for c in calls][-1] == "uncordon"
+    verbs = [c[1] for c in calls]
+    assert verbs.index("uncordon") > verbs.index("drain")
 
 
 def test_a_node_left_cordoned_fails_the_experiment(monkeypatch) -> None:
