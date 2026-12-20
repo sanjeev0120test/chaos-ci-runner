@@ -40,6 +40,7 @@ from chaos_ci_runner.config import (
     namespace_mismatches,
     resolve_manifest,
 )
+from chaos_ci_runner.discover import is_kustomization, load_manifests
 from chaos_ci_runner.engines import ChaosMeshEngine, LitmusEngine
 from chaos_ci_runner.engines.base import (
     ChaosEngine,
@@ -68,7 +69,7 @@ app = typer.Typer(
     add_completion=False,
     help="CI-only chaos engineering with Chaos Mesh and LitmusChaos.",
 )
-console = Console()
+console = Console(soft_wrap=True)
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -99,11 +100,13 @@ def validate(
         console.print(f"[red]invalid config:[/red] {e}")
         raise typer.Exit(code=2) from None
     manifest_path = resolve_manifest(config, cfg.target.manifest)
-    if manifest_path.is_file():
-        mismatches = namespace_mismatches(
-            manifest_path.read_text(encoding="utf-8"),
-            cfg.target.namespace,
-        )
+    if manifest_path.exists():
+        try:
+            objects = load_manifests(manifest_path)
+        except (ToolMissingError, CommandError) as e:
+            console.print(f"[yellow]skipped the manifest namespace check:[/yellow] {e}")
+            objects = []
+        mismatches = namespace_mismatches(objects, cfg.target.namespace)
         if mismatches:
             for mismatch in mismatches:
                 console.print(f"[red]invalid config:[/red] {mismatch}")
@@ -125,7 +128,7 @@ def plan(
         console.print(f"[red]invalid config:[/red] {e}")
         raise typer.Exit(code=2) from None
     manifest_path = resolve_manifest(config, cfg.target.manifest)
-    if not manifest_path.is_file():
+    if not manifest_path.exists():
         console.print(f"[red]target manifest not found:[/red] {manifest_path}")
         raise typer.Exit(code=2)
     docs: list[dict] = []
@@ -143,6 +146,88 @@ def plan(
 def schema() -> None:
     """Print the JSON Schema for chaos.yaml."""
     typer.echo(json.dumps(ChaosConfig.model_json_schema(), indent=2))
+
+
+@app.command()
+def discover(
+    manifest: Annotated[
+        Path,
+        typer.Option("--manifest", "-m", help="Manifest file, directory, or kustomization"),
+    ],
+    namespace: Annotated[
+        str, typer.Option("--namespace", "-n", help="Namespace for objects without one")
+    ] = "default",
+    out: Annotated[
+        Path | None, typer.Option("--out", "-o", help="Write a starter chaos.yaml here")
+    ] = None,
+    force: Annotated[bool, typer.Option("--force", help="Overwrite --out")] = False,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="text or json")] = "text",
+    fail_on: Annotated[
+        str,
+        typer.Option("--fail-on", help="Exit 1 at this finding severity: none, low, medium, high"),
+    ] = "none",
+) -> None:
+    """Find resilience risks in manifests and propose experiments for them."""
+    from chaos_ci_runner import discover as disc
+
+    if fail_on not in ("none", *disc.SEVERITY_RANK):
+        console.print(f"[red]unknown --fail-on:[/red] {fail_on}")
+        raise typer.Exit(code=2)
+    if not manifest.exists():
+        console.print(f"[red]manifest not found:[/red] {manifest}")
+        raise typer.Exit(code=2)
+    try:
+        objects = disc.load_manifests(manifest)
+    except (ToolMissingError, CommandError, OSError, yaml.YAMLError) as e:
+        console.print(f"[red]cannot read manifests:[/red] {e}")
+        raise typer.Exit(code=2) from None
+    result = disc.discover(objects, namespace=namespace)
+
+    if fmt == "json":
+        typer.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        console.print(
+            f"[bold]discover:[/bold] {len(result.workloads)} workload(s), "
+            f"{len(result.services)} service(s), {len(result.dependencies)} dependency edge(s)"
+        )
+        for dep in result.dependencies:
+            target = dep.target.ref if dep.target else "?"
+            console.print(f"  {dep.caller} -> service/{dep.service} ({target}, port {dep.port})")
+        colors = {"high": "red", "medium": "yellow", "low": "cyan"}
+        for f in result.findings:
+            c = colors[f.severity]
+            exposed = f" [dim](exposed by {f.exposed_by})[/dim]" if f.exposed_by else ""
+            console.print(f"  [{c}]{f.severity:6}[/{c}] {f.id} {f.workload}: {f.message}{exposed}")
+            console.print(f"         fix: {f.fix}")
+        if not result.findings:
+            console.print("  [green]no findings[/green]")
+
+    if out is not None:
+        if out.exists() and not force:
+            console.print(f"[red]{out} exists; pass --force to overwrite[/red]")
+            raise typer.Exit(code=2)
+        rel = Path(os.path.relpath(manifest.resolve(), out.resolve().parent)).as_posix()
+        starter = disc.starter_config(result, manifest=rel, namespace=namespace)
+        if not starter["experiments"]:
+            console.print("[red]no Deployment or StatefulSet found; nothing to experiment on[/red]")
+            raise typer.Exit(code=2)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            disc.STARTER_HEADER + yaml.safe_dump(starter, sort_keys=False),
+            encoding="utf-8",
+        )
+        load_config(out)
+        console.print(
+            f"[green]wrote {out}[/green] with {len(starter['experiments'])} experiment(s)"
+        )
+
+    worst = result.worst()
+    if (
+        fail_on != "none"
+        and worst is not None
+        and disc.SEVERITY_RANK[worst] >= disc.SEVERITY_RANK[fail_on]
+    ):
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -440,10 +525,14 @@ def _build_engines(cfg: ChaosConfig) -> dict[str, ChaosEngine]:
 
 def _apply_target(cluster: Cluster, cfg: ChaosConfig, config_path: Path) -> None:
     manifest_path = resolve_manifest(config_path, cfg.target.manifest)
-    if not manifest_path.is_file():
+    if is_kustomization(manifest_path):
+        shell_run(["kubectl", "apply", "-k", str(manifest_path)], env=cluster.env, timeout=120)
+    elif manifest_path.is_dir():
+        shell_run(["kubectl", "apply", "-f", str(manifest_path)], env=cluster.env, timeout=120)
+    elif manifest_path.is_file():
+        kubectl_apply(cluster, manifest_path.read_text(encoding="utf-8"))
+    else:
         raise FileNotFoundError(f"target manifest not found: {manifest_path}")
-    payload = manifest_path.read_text(encoding="utf-8")
-    kubectl_apply(cluster, payload)
 
 
 def _dump_diagnostics(cluster: Cluster, out_dir: Path) -> None:

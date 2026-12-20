@@ -364,14 +364,16 @@ def _require_dns1123(value: str, what: str) -> None:
         )
 
 
-def namespace_mismatches(manifest_text: str, expected: str) -> list[str]:
+def namespace_mismatches(manifest: str | list[dict[str, Any]], expected: str) -> list[str]:
     """Names of resources whose namespace disagrees with target.namespace.
 
-    Cluster-scoped objects are ignored. A resource with no namespace is left
-    alone, because kubectl apply then uses the current context namespace.
+    `manifest` is YAML text or already-parsed objects. Cluster-scoped
+    objects are ignored. A resource with no namespace is left alone,
+    because kubectl apply then uses the current context namespace.
     """
     mismatches: list[str] = []
-    for doc in yaml.safe_load_all(manifest_text):
+    docs = yaml.safe_load_all(manifest) if isinstance(manifest, str) else manifest
+    for doc in docs:
         if not isinstance(doc, dict):
             continue
         kind = str(doc.get("kind") or "object")
@@ -389,7 +391,7 @@ def namespace_mismatches(manifest_text: str, expected: str) -> list[str]:
 
 
 def resolve_manifest(config_path: str | Path, manifest: str) -> Path:
-    """Locate the workload manifest.
+    """Locate the workload manifest: a file, a directory, or a kustomization.
 
     Absolute paths are used as given. Relative paths are tried next to the
     chaos.yaml file first, then against the current working directory. The
@@ -400,10 +402,10 @@ def resolve_manifest(config_path: str | Path, manifest: str) -> Path:
     if path.is_absolute():
         return path
     beside_config = (Path(config_path).parent / path).resolve()
-    if beside_config.is_file():
+    if beside_config.exists():
         return beside_config
     from_cwd = (Path.cwd() / path).resolve()
-    if from_cwd.is_file():
+    if from_cwd.exists():
         return from_cwd
     return beside_config
 
