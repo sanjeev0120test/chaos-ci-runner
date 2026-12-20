@@ -89,8 +89,7 @@ def test_during_breach_is_a_reason_to_halt() -> None:
         prometheus_probe_specs=[],
         windows=[lost],
     )
-    assert reason is not None
-    assert "breach" in reason
+    assert reason == "api during success_rate_pct 50 (SLO 99)"
 
 
 def test_empty_during_window_does_not_halt() -> None:

@@ -1,110 +1,77 @@
-"""Tests for the resilience score (v3)."""
+"""Resilience score: weighted mean of per-experiment probe success."""
 
 from __future__ import annotations
 
-import time
-
-from chaos_ci_runner.engines.base import ExperimentResult
-from chaos_ci_runner.gate import GateOutcome, ProbeBreach
-from chaos_ci_runner.probes import ProbeSample, ProbeWindow
-from chaos_ci_runner.score import compute
+from chaos_ci_runner.analysis import ExperimentImpact, ProbeImpact
+from chaos_ci_runner.score import SCORE_MODEL, compute
 
 
-def _exp(succ: bool = True) -> ExperimentResult:
-    return ExperimentResult(
-        name="x",
-        engine="chaos-mesh",
-        started_at=time.time(),
-        finished_at=time.time() + 1,
-        status="succeeded" if succ else "failed",
+def _probe(*, availability: float = 100.0, recovered: bool = True) -> ProbeImpact:
+    return ProbeImpact(
+        probe="api",
+        kind="http",
+        samples=40,
+        failures=round(40 * (100 - availability) / 100),
+        availability_pct=availability,
+        slo_availability_pct=99.0,
+        latency_p99_ms=50.0,
+        slo_latency_p99_ms=500.0,
+        time_to_recover_s=0.0 if recovered else None,
+        recovered=recovered,
     )
 
 
-def _win(rate_pct: float, n: int = 100) -> ProbeWindow:
-    n_ok = int(round(n * rate_pct / 100))
-    samples = [ProbeSample(ok=True, latency_ms=10, status=200) for _ in range(n_ok)]
-    samples += [ProbeSample(ok=False, latency_ms=10, status=500) for _ in range(n - n_ok)]
-    return ProbeWindow(probe="p", window="baseline", kind="http", samples=samples)
-
-
-def test_perfect_run_scores_100() -> None:
-    s = compute(
-        experiments=[_exp(), _exp()],
-        windows=[_win(100), _win(100)],
-        gate=GateOutcome(
-            passed=True,
-            pass_rate_pct=100.0,
-            experiments_total=2,
-            experiments_succeeded=2,
-        ),
+def _impact(name: str, *, status: str = "succeeded", weight: int = 10, probes=None):
+    return ExperimentImpact(
+        experiment=name,
+        status=status,
+        weight=weight,
+        window_start=0.0,
+        window_end=1.0,
+        probes=[_probe()] if probes is None else probes,
     )
+
+
+def test_every_assertion_held_scores_100() -> None:
+    s = compute([_impact("a"), _impact("b")])
     assert s.score == 100.0
-    assert s.experiment_pass_rate == 1.0
-    assert s.probe_success_rate == 1.0
+    assert s.model == SCORE_MODEL
+    assert s.points_lost() == []
 
 
-def test_half_experiments_failed_drops_score() -> None:
+def test_failed_assertion_costs_its_share() -> None:
+    # One of three assertions (availability) failed for `b`: 66.7% for b.
+    s = compute([_impact("a"), _impact("b", probes=[_probe(availability=80.0)])])
+    assert round(s.score, 2) == round((100 + 200 / 3) / 2, 2)
+    assert s.points_lost()[0][0] == "b"
+
+
+def test_weights_scale_each_experiment() -> None:
+    critical = _impact("critical", weight=10, probes=[_probe(availability=50, recovered=False)])
+    minor = _impact("minor", weight=1)
+    s = compute([critical, minor])
+    # critical: 1 of 3 assertions held (latency) -> 33.3%; minor 100%.
+    expected = (10 * 100 / 3 + 1 * 100) / 11
+    assert abs(s.score - expected) < 1e-9
+
+
+def test_skipped_and_uninjected_experiments_score_zero() -> None:
     s = compute(
-        experiments=[_exp(True), _exp(False)],
-        windows=[_win(100)],
-        gate=GateOutcome(
-            passed=False,
-            pass_rate_pct=50.0,
-            experiments_total=2,
-            experiments_succeeded=1,
-        ),
+        [
+            _impact("ran"),
+            _impact("skipped", status="skipped", probes=[]),
+            _impact("timeout", status="timeout"),
+        ]
     )
-    # 60 * 0.5 + 25 * 1.0 + 15 * 1.0 = 70
-    assert 65 <= s.score <= 75
+    assert abs(s.score - 100 / 3) < 1e-9
 
 
-def test_breaches_apply_penalty() -> None:
-    breaches = [
-        ProbeBreach(probe="p", window="during", metric="x", threshold=99, actual=50)
-        for _ in range(5)
-    ]
-    s = compute(
-        experiments=[_exp()],
-        windows=[_win(100)],
-        gate=GateOutcome(
-            passed=False,
-            pass_rate_pct=100.0,
-            experiments_total=1,
-            experiments_succeeded=1,
-            breaches=breaches,
-        ),
-    )
-    # All 15 breach points zeroed (5 breaches >= cap)
-    assert 84 <= s.score <= 86
-
-
-def test_empty_window_counts_as_zero_success() -> None:
-    empty = ProbeWindow(probe="p", window="baseline", kind="http", samples=[])
-    s = compute(
-        experiments=[_exp()],
-        windows=[empty],
-        gate=GateOutcome(
-            passed=False,
-            pass_rate_pct=100.0,
-            experiments_total=1,
-            experiments_succeeded=1,
-        ),
-    )
-    # 60 * 1 + 25 * 0 + 15 * 1 = 75
-    assert s.probe_success_rate == 0.0
-    assert s.score == 75.0
-
-
-def test_no_probes_does_not_penalize() -> None:
-    s = compute(
-        experiments=[_exp()],
-        windows=[],
-        gate=GateOutcome(
-            passed=True,
-            pass_rate_pct=100.0,
-            experiments_total=1,
-            experiments_succeeded=1,
-        ),
-    )
-    # 60 + 25 + 15
+def test_injected_fault_without_probes_scores_100() -> None:
+    s = compute([_impact("blind", probes=[])])
     assert s.score == 100.0
+
+
+def test_weight_zero_is_reported_but_not_scored() -> None:
+    s = compute([_impact("scored"), _impact("info", weight=0, status="failed")])
+    assert s.score == 100.0
+    assert [e.name for e in s.experiments] == ["scored", "info"]

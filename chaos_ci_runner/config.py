@@ -147,6 +147,15 @@ class ExperimentSpec(BaseModel):
     name: str
     engine: Literal["chaos-mesh", "litmus"]
     duration_s: int = Field(30, ge=1, le=900)
+    weight: int = Field(
+        10,
+        ge=0,
+        le=10,
+        description=(
+            "Importance of this experiment in the resilience score, 0-10 (LitmusChaos / "
+            "Harness scale). 0 runs the experiment without scoring it."
+        ),
+    )
 
     kind: str | None = Field(
         default=None,
@@ -210,6 +219,28 @@ class GateSpec(BaseModel):
             "has already breached its SLO."
         ),
     )
+    require_baseline_steady_state: bool = Field(
+        default=True,
+        description=(
+            "Do not inject faults when the baseline window already breaches an SLO. "
+            "Every experiment is recorded as skipped and the gate fails."
+        ),
+    )
+    recovery_timeout_s: int = Field(
+        default=30,
+        ge=0,
+        le=600,
+        description=(
+            "After each experiment, wait up to this long for every probe to be healthy "
+            "again before the next experiment starts."
+        ),
+    )
+    min_resilience_score: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=100.0,
+        description="Fail the gate when the resilience score is below this value.",
+    )
     tier: Literal["critical", "standard", "best-effort"] = "standard"
     max_score_drop: float | None = Field(
         default=None,
@@ -267,6 +298,8 @@ class ChaosConfig(BaseModel):
             )
         for exp in self.experiments:
             _require_dns1123(exp.name, "experiment name")
+        if not any(exp.weight > 0 for exp in self.experiments):
+            raise ValueError("at least one experiment needs weight > 0 to compute a score")
 
 
 def _require_dns1123(value: str, what: str) -> None:

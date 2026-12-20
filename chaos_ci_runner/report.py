@@ -6,14 +6,17 @@ The Markdown is tuned for posting on a GitHub PR or as a step summary.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from chaos_ci_runner import __version__
+from chaos_ci_runner.analysis import ExperimentImpact
 from chaos_ci_runner.engines.base import ExperimentResult
 from chaos_ci_runner.gate import GateOutcome
 from chaos_ci_runner.probes import ProbeWindow
 from chaos_ci_runner.score import ResilienceScore
+
+REPORT_SCHEMA = 2
 
 
 @dataclass
@@ -30,6 +33,7 @@ class RunReport:
     hypothesis: str = ""
     tier: str = "standard"
     max_score_drop: float = 5.0
+    impacts: list[ExperimentImpact] = field(default_factory=list)
 
     @property
     def duration_s(self) -> float:
@@ -37,6 +41,7 @@ class RunReport:
 
     def to_dict(self) -> dict:
         return {
+            "schema": REPORT_SCHEMA,
             "version": __version__,
             "config": self.config_path,
             "cluster": self.cluster_name,
@@ -51,10 +56,16 @@ class RunReport:
                     "status": e.status,
                     "duration_s": round(e.duration_s, 2),
                     "message": e.message,
+                    "started_at": e.started_at,
+                    "injected_at": e.injected_at,
+                    "finished_at": e.finished_at,
+                    "settled_at": e.settled_at,
+                    "recovered": e.recovered,
                 }
                 for e in self.experiments
             ],
             "probes": [w.to_dict() for w in self.probe_windows],
+            "analysis": [i.to_dict() for i in self.impacts],
             "gate": self.gate.to_dict(),
             "score": self.score.to_dict() if self.score else None,
             "hypothesis": self.hypothesis,
@@ -95,33 +106,83 @@ def cap_markdown(text: str, limit: int = 65536) -> str:
     return clipped + note
 
 
+def _fmt_burn(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.1f}x"
+
+
+def _fmt_ttr(seconds: float | None, recovered: bool) -> str:
+    if not recovered or seconds is None:
+        return "**not recovered**"
+    return f"{seconds:.1f}s"
+
+
+def _fmt_ms(value: float | None) -> str:
+    return "-" if value is None else f"{value:.0f}"
+
+
+def _impact_lines(impacts: list[ExperimentImpact]) -> list[str]:
+    lines = [
+        "",
+        "### Experiment impact",
+        "",
+        "Each fault is judged on the samples taken from its start until the service "
+        "was healthy again.",
+        "",
+        "| experiment | verdict | weight | probe success | probe | availability % (SLO) "
+        "| p99 ms (SLO) | burn rate | time to recover |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for impact in impacts:
+        head = (
+            f"| `{md_cell(impact.experiment)}` | {impact.verdict} | {impact.weight} | "
+            f"{impact.probe_success_pct:.1f}% "
+        )
+        if not impact.probes:
+            lines.append(head + "| - | - | - | - | - |")
+            continue
+        for probe in impact.probes:
+            if probe.kind == "http":
+                latency = f"{_fmt_ms(probe.latency_p99_ms)} ({_fmt_ms(probe.slo_latency_p99_ms)})"
+            else:
+                latency = "-"
+            lines.append(
+                head + f"| `{md_cell(probe.probe)}` | {probe.availability_pct:.1f} "
+                f"({probe.slo_availability_pct:g}) | {latency} | {_fmt_burn(probe.burn_rate)} | "
+                f"{_fmt_ttr(probe.time_to_recover_s, probe.recovered)} |"
+            )
+    return lines
+
+
 def render_markdown(report: RunReport) -> str:
     g = report.gate
     verdict = "PASS" if g.passed else "FAIL"
     lines: list[str] = []
-    score_suffix = f" (score {report.score.score:.1f}/100)" if report.score else ""
+    score_suffix = f" (resilience score {report.score.score:.1f}/100)" if report.score else ""
     lines.append(f"## chaos-ci-runner: {verdict}{score_suffix}")
     lines.append("")
     lines.append(f"- tier: `{report.tier}` (max score drop {report.max_score_drop:g})")
     if report.hypothesis.strip():
         lines.append(f"- hypothesis: {report.hypothesis.strip()}")
     lines.append(
-        f"- experiments: **{g.experiments_succeeded}/{g.experiments_total}** "
+        f"- experiments: **{g.experiments_succeeded}/{g.experiments_total}** injected "
         f"({g.pass_rate_pct:.1f}% pass rate)"
     )
     lines.append(f"- probe breaches: **{len(g.breaches)}**")
     lines.append(f"- run duration: {report.duration_s:.1f}s")
     if report.score is not None:
-        lines.append(
-            f"- score breakdown: experiments {report.score.breakdown['experiments']:.1f} "
-            f"+ probes {report.score.breakdown['probes']:.1f} "
-            f"+ breach penalty {report.score.breakdown['breach_penalty']:.1f}"
-        )
+        lost = report.score.points_lost()
+        if lost:
+            detail = ", ".join(f"`{md_cell(name)}` -{pts:.1f}" for name, pts in lost)
+            lines.append(f"- score points lost: {detail}")
+        lines.append(f"- score model: `{report.score.model}`")
     if g.reasons:
         lines.append("")
         lines.append("**Reasons:**")
         for r in g.reasons:
             lines.append(f"- {r}")
+
+    if report.impacts:
+        lines.extend(_impact_lines(report.impacts))
 
     if g.recovery:
         lines.append("")
@@ -140,12 +201,12 @@ def render_markdown(report: RunReport) -> str:
         lines.append("")
         lines.append("### Experiments")
         lines.append("")
-        lines.append("| name | engine | status | duration |")
-        lines.append("|---|---|---|---|")
+        lines.append("| name | engine | status | duration | note |")
+        lines.append("|---|---|---|---|---|")
         for e in report.experiments:
             lines.append(
                 f"| `{md_cell(e.name)}` | {md_cell(e.engine)} | {md_cell(e.status)} | "
-                f"{e.duration_s:.1f}s |"
+                f"{e.duration_s:.1f}s | {md_cell(e.message[:160])} |"
             )
 
     http_windows = [w for w in report.probe_windows if w.kind == "http"]
@@ -155,12 +216,13 @@ def render_markdown(report: RunReport) -> str:
         lines.append("")
         lines.append("### HTTP probes")
         lines.append("")
-        lines.append("| probe | window | success% | p99 (ms) | samples |")
-        lines.append("|---|---|---|---|---|")
+        lines.append("| probe | window | success% | p50 (ms) | p95 (ms) | p99 (ms) | samples |")
+        lines.append("|---|---|---|---|---|---|---|")
         for w in http_windows:
             lines.append(
                 f"| `{md_cell(w.probe)}` | {w.window} | {w.success_rate_pct:.1f} | "
-                f"{w.latency_p99_ms:.1f} | {w.total} |"
+                f"{w.latency_p50_ms:.1f} | {w.latency_p95_ms:.1f} | {w.latency_p99_ms:.1f} | "
+                f"{w.total} |"
             )
 
     if prom_windows:
@@ -183,8 +245,8 @@ def render_markdown(report: RunReport) -> str:
         lines.append("|---|---|---|---|---|")
         for b in g.breaches:
             lines.append(
-                f"| `{md_cell(b.probe)}` | {b.window} | {md_cell(b.metric)} | "
-                f"{b.threshold} | {b.actual} |"
+                f"| `{md_cell(b.probe)}` | {md_cell(b.window)} | {md_cell(b.metric)} | "
+                f"{b.threshold:g} | {b.actual:g} |"
             )
 
     lines.append("")

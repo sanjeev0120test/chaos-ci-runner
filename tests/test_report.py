@@ -98,6 +98,49 @@ def test_render_markdown_fail_includes_breaches_section() -> None:
     assert "mock breach" in md
 
 
+def test_markdown_shows_experiment_impact_and_points_lost() -> None:
+    from chaos_ci_runner.analysis import ExperimentImpact, ProbeImpact
+    from chaos_ci_runner.score import compute
+
+    impact = ExperimentImpact(
+        experiment="kill",
+        status="succeeded",
+        weight=10,
+        window_start=0,
+        window_end=12,
+        probes=[
+            ProbeImpact(
+                probe="root",
+                kind="http",
+                samples=40,
+                failures=4,
+                availability_pct=90.0,
+                slo_availability_pct=99.0,
+                latency_p99_ms=80.0,
+                slo_latency_p99_ms=500.0,
+                burn_rate=10.0,
+                time_to_recover_s=None,
+                recovered=False,
+            )
+        ],
+    )
+    rpt = _report(passed=False)
+    rpt.impacts = [impact]
+    rpt.score = compute([impact])
+    md = render_markdown(rpt)
+    assert "### Experiment impact" in md
+    assert "| `kill` | fail | 10 | 33.3% | `root` | 90.0 (99) | 80 (500) | 10.0x |" in md
+    assert "**not recovered**" in md
+    assert "`kill` -66.7" in md
+    data = rpt.to_dict()
+    assert data["analysis"][0]["probes"][0]["assertions"] == {
+        "availability": False,
+        "latency_p99": True,
+        "recovered": False,
+    }
+    assert data["score"]["model"] == "weighted-probe-success/v1"
+
+
 def test_write_json_and_markdown(tmp_path: Path) -> None:
     rpt = _report()
     j = write_json(rpt, tmp_path / "out" / "report.json")

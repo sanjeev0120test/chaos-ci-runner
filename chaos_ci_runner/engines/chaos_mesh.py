@@ -30,6 +30,9 @@ CHAOS_MESH_VERSION = "2.7.0"
 CHAOS_MESH_API_GROUP = "chaos-mesh.org/v1alpha1"
 
 DEFAULT_KIND = "PodChaos"
+# Status poll. Injection is detected within this long, and the hold
+# timer starts from that detection.
+POLL_INTERVAL_S = 1.0
 
 
 def chaos_mesh_helm_args(*, version: str, chart_repo: str) -> list[str]:
@@ -244,7 +247,7 @@ class ChaosMeshEngine:
                             exp.duration_s,
                         )
                     break
-                time.sleep(2)
+                time.sleep(POLL_INTERVAL_S)
             else:
                 status = "timeout"
                 message = (
@@ -263,6 +266,7 @@ class ChaosMeshEngine:
             status=status,
             message=message,
             raw=last_obj,
+            injected_at=injected_at,
         )
 
     def cleanup(self, cluster: Cluster) -> None:

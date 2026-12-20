@@ -31,9 +31,11 @@ import yaml
 from rich.console import Console
 
 from chaos_ci_runner import __version__
+from chaos_ci_runner.analysis import analyze
 from chaos_ci_runner.cluster import Cluster, down, up
 from chaos_ci_runner.config import (
     ChaosConfig,
+    ExperimentSpec,
     load_config,
     namespace_mismatches,
     resolve_manifest,
@@ -47,14 +49,14 @@ from chaos_ci_runner.engines.base import (
 )
 from chaos_ci_runner.engines.chaos_mesh import chaos_mesh_manifest
 from chaos_ci_runner.engines.litmus import litmus_job_manifest
-from chaos_ci_runner.gate import during_steady_state_lost, evaluate
+from chaos_ci_runner.gate import during_steady_state_lost, evaluate, steady_state_violation
 from chaos_ci_runner.observability import PrometheusInstaller
 from chaos_ci_runner.probes import (
     BackgroundProbe,
     BackgroundPrometheusProbe,
     ProbeWindow,
-    run_http_probe,
-    run_prometheus_probe,
+    run_window,
+    wait_for_recovery,
 )
 from chaos_ci_runner.regression import compare_reports
 from chaos_ci_runner.report import RunReport, render_markdown, write_json, write_markdown
@@ -243,78 +245,53 @@ def run(
             timeout_s=cfg.target.ready_timeout_s,
         )
 
-        probe_windows: list[ProbeWindow] = []
         prom_url = prom_installer.base_url if prom_installer is not None else ""
+        http_specs = cfg.steady_state.http_probes
+        prom_specs = cfg.steady_state.prometheus_probes
 
         log.info("running baseline probes")
-        for spec in cfg.steady_state.http_probes:
-            probe_windows.append(run_http_probe(spec, window="baseline"))
-        for pspec in cfg.steady_state.prometheus_probes:
-            probe_windows.append(run_prometheus_probe(pspec, base_url=prom_url, window="baseline"))
+        probe_windows: list[ProbeWindow] = run_window(
+            http_specs, prom_specs, prom_url=prom_url, window="baseline"
+        )
+        precondition = ""
+        if cfg.gate.require_baseline_steady_state:
+            precondition = (
+                steady_state_violation(
+                    http_probe_specs=http_specs,
+                    prometheus_probe_specs=prom_specs,
+                    windows=probe_windows,
+                )
+                or ""
+            )
+        if precondition:
+            reason = f"steady state not established before chaos: {precondition}"
+            log.warning("not injecting faults; %s", reason)
+            results = [_skipped(exp, reason) for exp in cfg.experiments]
+        else:
+            during, results = _run_experiments(cluster, cfg, engines, prom_url)
+            probe_windows.extend(during)
+            log.info("running recovery probes")
+            probe_windows.extend(
+                run_window(http_specs, prom_specs, prom_url=prom_url, window="recovery")
+            )
 
-        bg_http = [BackgroundProbe(spec, window="during") for spec in cfg.steady_state.http_probes]
-        bg_prom = [
-            BackgroundPrometheusProbe(pspec, base_url=prom_url, window="during")
-            for pspec in cfg.steady_state.prometheus_probes
-        ]
-        for bp in bg_http:
-            bp.start()
-        for bp in bg_prom:
-            bp.start()
-
-        results: list[ExperimentResult] = []
-        halt_reason = ""
-        try:
-            for exp in cfg.experiments:
-                if cfg.gate.halt_when_steady_state_lost and not halt_reason:
-                    live = [bp.peek() for bp in bg_http] + [bp.peek() for bp in bg_prom]
-                    halt_reason = (
-                        during_steady_state_lost(
-                            http_probe_specs=cfg.steady_state.http_probes,
-                            prometheus_probe_specs=cfg.steady_state.prometheus_probes,
-                            windows=live,
-                        )
-                        or ""
-                    )
-                    if halt_reason:
-                        log.warning("halting remaining experiments: %s", halt_reason)
-                if halt_reason:
-                    now = time.time()
-                    results.append(
-                        ExperimentResult(
-                            name=exp.name,
-                            engine=exp.engine,
-                            started_at=now,
-                            finished_at=now,
-                            status="skipped",
-                            message=halt_reason,
-                        )
-                    )
-                    continue
-                eng = engines[exp.engine]
-                log.info("running experiment '%s' via %s", exp.name, exp.engine)
-                results.append(eng.run_experiment(cluster, exp))
-        finally:
-            for bp in bg_http:
-                probe_windows.append(bp.stop())
-            for bp in bg_prom:
-                probe_windows.append(bp.stop())
-
-        log.info("running recovery probes")
-        for spec in cfg.steady_state.http_probes:
-            probe_windows.append(run_http_probe(spec, window="recovery"))
-        for pspec in cfg.steady_state.prometheus_probes:
-            probe_windows.append(run_prometheus_probe(pspec, base_url=prom_url, window="recovery"))
-
+        impacts = analyze(
+            experiments=results,
+            specs=cfg.experiments,
+            during=probe_windows,
+            http_probe_specs=http_specs,
+            prometheus_probe_specs=prom_specs,
+        )
+        score = compute_score(impacts)
         outcome = evaluate(
             gate=cfg.gate,
             experiments=results,
-            http_probe_specs=cfg.steady_state.http_probes,
-            prometheus_probe_specs=cfg.steady_state.prometheus_probes,
+            http_probe_specs=http_specs,
+            prometheus_probe_specs=prom_specs,
             windows=probe_windows,
+            impacts=impacts,
+            score=score,
         )
-
-        score = compute_score(experiments=results, windows=probe_windows, gate=outcome)
         report = RunReport(
             config_path=str(config),
             cluster_name=cluster.name,
@@ -328,6 +305,7 @@ def run(
             hypothesis=cfg.steady_state.hypothesis,
             tier=cfg.gate.tier,
             max_score_drop=float(cfg.gate.max_score_drop or 0),
+            impacts=impacts,
         )
         json_path = write_json(report, report_dir / "report.json")
         md_path = write_markdown(report, report_dir / "report.md")
@@ -357,6 +335,79 @@ def run(
     finally:
         if cluster and not keep_cluster:
             down(cluster)
+
+
+def _skipped(exp: ExperimentSpec, reason: str) -> ExperimentResult:
+    now = time.time()
+    return ExperimentResult(
+        name=exp.name,
+        engine=exp.engine,
+        started_at=now,
+        finished_at=now,
+        status="skipped",
+        message=reason,
+    )
+
+
+def _run_experiments(
+    cluster: Cluster,
+    cfg: ChaosConfig,
+    engines: dict[str, ChaosEngine],
+    prom_url: str,
+) -> tuple[list[ProbeWindow], list[ExperimentResult]]:
+    """Run experiments in order while the during-window probes sample.
+
+    After each fault is removed, wait for every probe to be healthy again
+    (bounded by `gate.recovery_timeout_s`) before the next one starts.
+    """
+    log = logging.getLogger("chaos_ci_runner")
+    http_specs = cfg.steady_state.http_probes
+    prom_specs = cfg.steady_state.prometheus_probes
+    live: list[BackgroundProbe | BackgroundPrometheusProbe] = [
+        BackgroundProbe(spec, window="during") for spec in http_specs
+    ]
+    live += [
+        BackgroundPrometheusProbe(pspec, base_url=prom_url, window="during") for pspec in prom_specs
+    ]
+    for probe in live:
+        probe.start()
+
+    results: list[ExperimentResult] = []
+    halt_reason = ""
+    try:
+        for exp in cfg.experiments:
+            if cfg.gate.halt_when_steady_state_lost and not halt_reason:
+                halt_reason = (
+                    during_steady_state_lost(
+                        http_probe_specs=http_specs,
+                        prometheus_probe_specs=prom_specs,
+                        windows=[p.peek() for p in live],
+                    )
+                    or ""
+                )
+                if halt_reason:
+                    log.warning("halting remaining experiments: %s", halt_reason)
+            if halt_reason:
+                results.append(_skipped(exp, halt_reason))
+                continue
+            log.info("running experiment '%s' via %s", exp.name, exp.engine)
+            result = engines[exp.engine].run_experiment(cluster, exp)
+            result.settled_at, result.recovered = wait_for_recovery(
+                live,
+                since=result.finished_at,
+                timeout_s=cfg.gate.recovery_timeout_s,
+            )
+            log.info(
+                "experiment '%s' %s; %s %.1fs after the fault was removed",
+                exp.name,
+                result.status,
+                "recovered" if result.recovered else "still unhealthy",
+                result.settled_at - result.finished_at,
+            )
+            results.append(result)
+    finally:
+        windows = [probe.stop() for probe in live]
+    return windows, results
 
 
 def _build_engines(cfg: ChaosConfig) -> dict[str, ChaosEngine]:
@@ -458,11 +509,18 @@ def _print_summary(report: RunReport) -> None:
     color = "green" if g.passed else "red"
     verdict = "PASS" if g.passed else "FAIL"
     console.print(f"[{color}]chaos-ci-runner: {verdict}[/{color}]")
+    score = f"{report.score.score:.1f}" if report.score else "n/a"
     console.print(
         f"  experiments: {g.experiments_succeeded}/{g.experiments_total} "
         f"({g.pass_rate_pct:.1f}% pass)  breaches: {len(g.breaches)}  "
-        f"duration: {report.duration_s:.1f}s"
+        f"resilience score: {score}  duration: {report.duration_s:.1f}s"
     )
+    for impact in report.impacts:
+        console.print(
+            f"  - {impact.experiment}: {impact.verdict} "
+            f"({impact.assertions_passed}/{impact.assertions_total} assertions, "
+            f"{impact.probe_success_pct:.1f}%)"
+        )
     if g.reasons:
         for r in g.reasons:
             console.print(f"  - {r}")
@@ -525,6 +583,15 @@ def regression(
             f"[yellow]baseline {baseline} has no score (pre-v3 report); "
             f"accepting current score {diff.current:.1f}.[/yellow]"
         )
+        raise typer.Exit(code=diff.exit_code)
+    if diff.status == "model_changed":
+        console.print(
+            f"[yellow]baseline score model `{diff.baseline_model}` differs from "
+            f"`{diff.current_model}`; scores are not comparable. Accepting current score "
+            f"{diff.current:.1f} as the new baseline.[/yellow]"
+        )
+        for change in diff.changes:
+            console.print(f"  - {change}")
         raise typer.Exit(code=diff.exit_code)
 
     cur_sha = cur_data.get("commit_sha") or "current"
