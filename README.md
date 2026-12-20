@@ -1,315 +1,346 @@
 # chaos-ci-runner
 
-`chaos-ci-runner` runs a chaos experiment against a workload in an
-ephemeral k3d cluster, then fails the job if the workload does not meet
-the contract in `chaos.yaml`. There is no shared cluster, no operator to
-pre-install, and no scoreboard service. The report is a JSON artifact
-and a Markdown comment.
+`chaos-ci-runner` tests how a Kubernetes application behaves when things
+break, on every pull request. It deploys the application into a
+throwaway k3d cluster inside the CI job, injects real faults with
+[Chaos Mesh](https://chaos-mesh.org) (pods dying, dependencies slowing
+down or disappearing, packet loss, CPU and memory pressure, clock skew),
+measures what users would have seen, and fails the build when the
+application does not hold its SLOs. Each failure comes with what to
+change.
 
-It is for pull-request and mainline CI. It is not a production chaos
-product. Production chaos needs the real cluster, the real change
-process, and the real paging path. Those stay with Chaos Mesh, Litmus,
-or whatever already runs there. This tool borrows their experiment
-types and throws the cluster away when the job ends.
-
-The package is Python 3.11+ (`typer`, pydantic v2). The cluster path
-needs Linux, Docker, kubectl, Helm, and k3d. The unit-test path does
-not.
-
-## What a run decides
-
-A run has three separate decisions. They are easy to mix up, and they
-are not the same check.
-
-| Decision | Question | Default | Fails when |
-|---|---|---|---|
-| Gate | Did this run meet its own contract? | on | Exit code 1. See [Gate](#gate). |
-| Steady-state return | Did recovery come back to the baseline measured in this same run? | on (`gate.require_steady_state_return`) | Success rate drops by more than 10 points, or HTTP p99 is at least 100ms and 50% slower. |
-| Regression | Did the 0–100 score fall versus the last green artifact? | on in the reusable workflow, using `gate.tier` | Score drop is greater than `gate.max_score_drop`. |
-
-The score is not the gate. A run can pass its SLOs and still regress
-against last green, or the reverse. The report prints both.
-
-`steady_state.hypothesis` is copied into the report. It is not parsed
-and it is not a pass/fail expression. The probes are the hypothesis
-the gate can check.
-
-## Install
-
-From a checkout, for local commands that do not need a cluster:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"
-```
-
-CI installs the package with uv from this repository. See
-[CI in this repository](#ci-in-this-repository) and
-[Adopting it](#adopting-it).
-
-`chaos-ci-runner doctor` checks the cluster tools. It runs
-`docker version`, `docker info` (the daemon must answer),
-`kubectl version --client`, `helm version`, and `k3d version`.
-Exit 0 means all five answered. Exit 2 means one is missing or the
-daemon is down.
-
-## Command line
+It covers the whole chaos engineering loop in one command and one config
+file:
 
 ```text
-chaos-ci-runner version
-chaos-ci-runner doctor
-chaos-ci-runner validate --config chaos.yaml
-chaos-ci-runner schema
-chaos-ci-runner plan    --config chaos.yaml
-chaos-ci-runner run     --config chaos.yaml --report-dir reports/
-chaos-ci-runner regression --current reports/report.json \
-                           --baseline baseline/report.json \
-                           --config chaos.yaml
+discover  ->  plan  ->  inject + observe  ->  analyze  ->  score  ->  gate  ->  harden  ->  regress
 ```
 
-| Command | Cluster? | What it does |
+There is no shared cluster, no operator to pre-install, and no
+scoreboard service. Results are a JSON report, a Markdown summary (PR
+comment and job summary), and JUnit XML.
+
+## Does it tell a resilient service from a fragile one?
+
+The repository ships a two-service shop (`api` calls `inventory`) in two
+builds of the same code. The hardened build uses timeouts, a retry with
+backoff, a circuit breaker, a fallback, readiness that ignores
+dependencies, and graceful shutdown. The fragile build turns those off
+and runs one replica of each service. Both get the same four faults and
+the same SLO: checkout answers 200 within 500 ms p99 for 99% of
+requests. These numbers come from CI
+([run 50613572095](https://github.com/sanjeev0120test/chaos-ci-runner/actions/runs/50613572095)):
+
+| Fault (8 s each) | Hardened: availability, p99 | Fragile: availability, p99, time to recover |
 |---|---|---|
-| `version` | no | Prints `0.7.0`. |
-| `doctor` | no | Preflight for Docker, kubectl, Helm, and k3d. |
-| `validate` | no | Loads `chaos.yaml`. If the target manifest exists, fails when a namespaced object declares a different namespace. |
-| `schema` | no | Prints the JSON Schema for `chaos.yaml`. |
-| `plan` | no | Prints the experiment manifests that `run` would apply. |
-| `run` | yes | Full pipeline. `--keep-cluster` leaves the k3d cluster up. `--cluster-name` overrides the generated name. |
-| `regression` | no | Compares two `report.json` files. `--max-drop` overrides the tolerance. With `--config`, the tolerance comes from `gate.max_score_drop` / `gate.tier`. A missing baseline file is exit 0 (first run). A missing score in the current report is exit 2. |
+| Kill an inventory pod | 100%, 4 ms | 62.9%, 1017 ms, 3.7 s |
+| Evict an api pod (graceful) | 100%, 11 ms | 97.2%, 4 ms, 2.2 s |
+| Inventory 2 s slower (to api only) | 100%, 349 ms | 37.5%, 1018 ms, 6.1 s |
+| All inventory pods down | 100%, 351 ms | 19.0%, 1008 ms, 9.5 s |
+| **Resilience score / gate** | **100 / pass** | **41.7 / fail** |
 
-Exit codes, for `run` and `regression`:
+The fragile report names each broken assertion, the manifest findings
+that explain it (one replica, no preStop hook), and the fixes. CI
+requires the fragile run to fail with every fault injected. Otherwise a
+red result could just mean the tooling broke. The fragile numbers vary
+between runs because they depend on how a restart lines up with the
+probe's samples. Scores of 41.7 and 50.0 have been observed, and every
+run failed all four experiments. The hardened build has scored 100 on
+every run.
 
-| Code | Meaning |
-|---:|---|
-| 0 | Gate passed, or the score drop is within tolerance, or there is no baseline yet. |
-| 1 | Gate failed, or the score dropped further than allowed. |
-| 2 | Invalid config, missing tool, or any other infrastructure error. |
+## Contents
 
-On a gate failure, and on an infrastructure error after the cluster
-exists, `run` writes `reports/diagnostics/` (`kubectl get`, controller
-logs, Chaos Mesh and Litmus objects). The cluster is deleted afterwards
-unless `--keep-cluster` is set. `down` is best-effort: a failed delete
-does not hide the original error.
+- [What it gives each role](#what-it-gives-each-role)
+- [Quick start](#quick-start)
+- [The lifecycle, step by step](#the-lifecycle-step-by-step)
+- [How results are measured](#how-results-are-measured)
+- [Resilience score: definition and rationale](#resilience-score-definition-and-rationale)
+- [Gate and regression](#gate-and-regression)
+- [Fault catalog](#fault-catalog)
+- [Writing chaos.yaml](#writing-chaosyaml)
+- [Examples](#examples)
+- [Reports](#reports)
+- [CI: this repository and yours](#ci-this-repository-and-yours)
+- [Running Chaos Mesh on GitHub-hosted runners](#running-chaos-mesh-on-github-hosted-runners)
+- [Limitations](#limitations)
+- [Command line](#command-line)
+- [Repository map and local development](#repository-map-and-local-development)
 
-## Adopting it
+## What it gives each role
 
-Two files in the service repository.
+**Application SRE and service owners** (the main audience):
 
-`chaos.yaml` (the tested sample is
-[`examples/nginx/chaos.yaml`](examples/nginx/chaos.yaml); copy that and
-edit the manifest path, selectors, and thresholds):
+- Tests the code that only runs when something is wrong: client
+  timeouts, retries and backoff, circuit breakers, fallbacks, graceful
+  shutdown, readiness semantics. Those paths rarely run in unit tests,
+  and they are where incidents start.
+- Reports each fault in SLO terms: availability against the target, p50,
+  p95, and p99 latency, error-budget burn rate, and time to recover.
+  Each value covers only the samples taken while that fault was active.
+- A failed experiment tells you what broke ("checkout availability
+  62.9%, SLO 99%"), the likely cause in your manifests ("runs 1
+  replica"), and a checklist of fixes.
+- Catches resilience regressions in review. Removing a timeout, making
+  readiness call a dependency, or dropping to one replica is exactly
+  the diff between the hardened and fragile shop, and the gate catches
+  it.
 
-```yaml
-cluster:
-  port_mappings: ["30080:30080@server:0"]
+**Infra SRE:**
 
-observability:
-  prometheus: true
+- Validates platform-level guarantees with infrastructure faults: pod
+  loss, container restarts, network delay, loss, and partition, CPU and
+  memory pressure, and clock skew. Each tests replicas, PDBs, probes,
+  resource requests and limits, and topology spread.
+- `discover` flags the same risks statically, before a cluster exists
+  (nine checks, with the fault that would expose each one).
+- Ships a Chaos Mesh install that works on current GitHub-hosted runner
+  kernels, and documents what had to change
+  ([below](#running-chaos-mesh-on-github-hosted-runners)).
+- On failure, uploads a diagnostics bundle: events, chaos objects, and
+  controller and daemon logs.
 
-target:
-  manifest: ./k8s/app.yaml
-  namespace: default
-  ready_timeout_s: 120
+**Platform engineering architect:**
 
-steady_state:
-  hypothesis: The service stays reachable and the ready-pod count holds.
-  http_probes:
-    - name: api
-      url: http://localhost:30080/healthz
-      success_rate_pct: 99
-      latency_p99_ms: 200
-  prometheus_probes:
-    - name: pods-ready
-      query: 'sum(kube_pod_status_ready{namespace="default", condition="true"})'
-      min: 2
+- A paved road: one reusable workflow and one `chaos.yaml` per service.
+  Fault templates hide the Chaos Mesh CRD details, the schema is strict
+  (unknown keys fail), and `chaos-ci-runner schema` gives editors JSON
+  Schema validation.
+- One scoring model for every team. It is versioned in each report, so
+  changing the model never shows up as a fake regression.
+- A stable contract for any CI system or dashboard: exit codes 0, 1, and
+  2, `report.json` (schema 2), and JUnit XML.
+- Per-service criticality tiers set the allowed score drop. Engines are
+  adapters (Chaos Mesh, experimental Litmus), and nothing touches a
+  shared or production cluster.
+- Predictable cost: one scenario takes 1.5 to 2.5 minutes on a standard
+  GitHub-hosted runner, and scenarios run in parallel.
 
-experiments:
-  - name: pod-kill
-    engine: chaos-mesh
-    kind: PodChaos
-    duration_s: 20
-    spec:
-      action: pod-kill
-      mode: one
-      selector:
-        labelSelectors:
-          app: my-app
-  - name: net-delay
-    engine: chaos-mesh
-    kind: NetworkChaos
-    duration_s: 30
-    spec:
-      action: delay
-      mode: all
-      selector:
-        labelSelectors:
-          app: my-app
-      delay:
-        latency: "200ms"
+**The team:**
 
-gate:
-  tier: standard
-  min_pass_rate_pct: 100
-  fail_on_probe_breach: true
-  require_steady_state_return: true
-  halt_when_steady_state_lost: false
-```
+- Resilience bugs show up in a pull request, not in an incident review.
+- One number with a written definition and a trend. Every lost point
+  traces to a named fault and assertion.
+- A shared vocabulary: each catalog fault names the resilience property
+  it exercises and the fixes when it fails.
 
-`.github/workflows/chaos.yml`:
+## Quick start
 
-```yaml
-name: chaos
-on: [pull_request]
-jobs:
-  chaos:
-    uses: sanjeev0120test/chaos-ci-runner/.github/workflows/chaos-reusable.yml@main
-    with:
-      config: ./chaos.yaml
-```
+1. **Discover.** Point `discover` at your manifests (a file, a
+   directory, or a kustomization):
 
-Optional inputs on that reusable workflow:
+   ```bash
+   pip install git+https://github.com/sanjeev0120test/chaos-ci-runner
+   chaos-ci-runner discover -m k8s/ -n my-namespace -o chaos.yaml
+   ```
 
-| Input | Default | Meaning |
-|---|---|---|
-| `config` | required | Path to `chaos.yaml` in the caller repository. |
-| `chaos_ci_runner_ref` | `main` | Git ref installed with `uv pip`. |
-| `report_dir` | `reports` | Where `report.json` and `report.md` are written. |
-| `runner_os` | `ubuntu-latest` | GitHub-hosted runner. |
-| `comment_on_pr` | `true` | Upsert one pull-request comment. |
+   It prints static resilience findings and writes a starter
+   `chaos.yaml`. The starter has a pod-kill per workload, a delay and an
+   outage for every service-to-service dependency it finds in container
+   env vars, CPU stress on the entry service, and an HTTP probe per
+   NodePort.
 
-The job checks out the caller, installs this package and the pinned
-CLIs, runs `doctor`, runs `run`, downloads the last green `chaos-report`
-artifact from the default branch when one exists, runs `regression`,
-uploads `reports/` as `chaos-report`, and upserts a comment marked
-`<!-- chaos-ci-runner-report -->`. The job timeout is 20 minutes.
-Permissions needed: `contents: read`, `actions: read`,
-`pull-requests: write`.
+2. **Make the probes mean something.** Point each probe at a real
+   user-facing endpoint and set `success_rate_pct` and `latency_p99_ms`
+   from your SLOs. Without a probe, an experiment only proves the fault
+   was injected.
 
-Field-by-field schema:
-[docs/chaos-yaml-reference.md](docs/chaos-yaml-reference.md).
-`chaos-ci-runner schema` prints the same model as JSON Schema.
-Unknown keys are rejected (`extra: forbid`).
+3. **Check it without a cluster:**
 
-Names that become Kubernetes labels or object names must be DNS-1123
-labels: lowercase letters, digits, and hyphens, at most 63 characters,
-starting and ending with a letter or digit. That applies to
-`target.namespace`, every experiment name, and every probe name.
-Experiment names must be unique. Probe names must be unique across HTTP
-and Prometheus probes. Port mappings must match k3d's `--port` form
-(`30080:30080@server:0` is the one the nginx sample uses).
+   ```bash
+   chaos-ci-runner validate --config chaos.yaml   # schema, names, namespaces
+   chaos-ci-runner plan     --config chaos.yaml   # the exact Chaos Mesh objects
+   ```
 
-## How a run proceeds
+4. **Add the workflow** (`.github/workflows/chaos.yml`):
+
+   ```yaml
+   name: chaos
+   on: [pull_request]
+   jobs:
+     chaos:
+       uses: sanjeev0120test/chaos-ci-runner/.github/workflows/chaos-reusable.yml@main
+       with:
+         config: ./chaos.yaml
+   ```
+
+5. **Read the PR comment.** It shows the verdict, the score, the impact
+   of each fault, what to harden, and the steady-state comparison.
+   Failures open with the reasons.
+
+Start with one or two experiments, make them pass, then add more. A red
+run then points at the change.
+
+## The lifecycle, step by step
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant CLI as chaos-ci-runner
-    participant K3D as k3d
-    participant T as workload
-    CLI ->> CLI: load and validate chaos.yaml
-    CLI ->> K3D: cluster create, with port mappings
-    CLI ->> K3D: Helm-install Chaos Mesh, and Prometheus if enabled
-    CLI ->> T: kubectl apply
-    CLI ->> T: rollout status for Deployment, StatefulSet, DaemonSet
-    CLI ->> T: baseline probes
-    par during window
-        CLI ->> T: probes keep sampling
-    and
-        CLI ->> T: experiments, one after another
-    end
-    CLI ->> T: recovery probes
-    CLI ->> CLI: gate, score, report.json, report.md
-    CLI ->> K3D: cluster delete
+flowchart LR
+    A["discover<br/>static checks +<br/>starter config"] --> B["validate / plan<br/>no cluster"]
+    B --> C["prepare<br/>k3d + Chaos Mesh +<br/>app, in parallel"]
+    C --> D["baseline<br/>steady state<br/>must hold"]
+    D --> E["inject one fault<br/>probes sample<br/>throughout"]
+    E --> F["remove, wait until<br/>healthy (settle)"]
+    F -->|next fault| E
+    F --> G["recovery window"]
+    G --> H["analyze per fault<br/>score, gate"]
+    H --> I["report: what broke,<br/>why, what to fix<br/>JSON, MD, JUnit"]
+    I --> J["regression vs<br/>last green run"]
 ```
 
-1. Load `chaos.yaml`. This fails before a cluster exists when the
-   schema, names, port mappings, or duplicate names are wrong.
-2. `k3d cluster create`. The k3s image defaults to
-   `rancher/k3s:v1.30.4-k3s1`. NodePort mappings are how probes on the
-   runner reach the workload.
-3. Install the engines the experiments ask for. Chaos Mesh is Helm
-   chart `2.7.0` from `https://charts.chaos-mesh.org`, into namespace
-   `chaos-mesh`, with `--create-namespace`. Litmus, if any experiment
-   uses it, gets a namespace and RBAC only. It does not install
-   `litmus-operator`. That engine is experimental: experiments run as
-   Jobs using `litmuschaos/go-runner:3.10.0`.
-4. If `observability.prometheus` is true, Helm-install
-   `prometheus-community/prometheus` chart `27.5.1` into `monitoring`.
-   Alertmanager, node-exporter, Pushgateway, and the server persistent
-   volume are off. kube-state-metrics stays on. Prometheus is exposed
-   on NodePort `30090` unless `prometheus_node_port` changes it.
-   Prometheus probes without this flag are a config error.
-5. Apply the target manifest. Relative paths are resolved next to
-   `chaos.yaml`, then from the working directory. Wait for rollout of
-   every Deployment, StatefulSet, and DaemonSet in `target.namespace`.
-   A namespace with none of those returns immediately. The timeout is
-   `target.ready_timeout_s` (default 60).
-6. Baseline probes, for `duration_s` each. HTTP and PromQL.
-7. Start during-window probes on background threads, then run
-   experiments in order. With `gate.halt_when_steady_state_lost: true`,
-   an experiment that has not started is recorded as `skipped` once a
-   during-window probe has at least one sample and has breached its
-   SLO. An empty during window does not halt. The nginx sample leaves
-   this off, so both of its experiments run. Skipped experiments do
-   not count as successes.
-8. Stop the during-window probes. The gate scores a snapshot taken at
-   stop, so a request still in flight cannot change the window.
-9. Recovery probes, same specs, window name `recovery`.
-10. Evaluate the gate, compute the score, write `report.json` and
-    `report.md`. Markdown posted to GitHub is capped at 64 KiB. Table
-    cells escape `|`. Probe logs drop URL userinfo and query strings.
-11. If `GITHUB_STEP_SUMMARY` is set, append the Markdown there.
-12. Delete the cluster.
+1. **Discover** (`chaos-ci-runner discover`) reads the manifests `run`
+   will apply and reports these checks:
 
-Chaos Mesh watch, per experiment: `Stop`, `AllRecovered`, a pause
-after injection, or holding for `duration_s` after injection is
-success. A pause before injection is failure. No injection within 60
-seconds is failure. The CRD is deleted when the watch finishes, including
-when the watch raises.
+   | ID | Severity | Finding | Fault that exposes it |
+   |---|---|---|---|
+   | CCR001 | high | fewer than 2 replicas (HPA `minReplicas` counts) | pod-kill |
+   | CCR002 | high | served container without a readinessProbe | pod-kill |
+   | CCR003 | low | no livenessProbe | — |
+   | CCR004 | medium | no CPU or memory requests | cpu-stress |
+   | CCR005 | medium | no memory limit | memory-stress |
+   | CCR006 | medium | 2+ replicas but no PodDisruptionBudget | pod-kill |
+   | CCR007 | low | replicas not spread across nodes or zones | — |
+   | CCR008 | medium | image not pinned (no tag, `latest`, no digest) | — |
+   | CCR009 | low | served container without a preStop hook | pod-kill |
 
-## Probes
+   These follow the production-readiness rules that kube-score and
+   Polaris popularized, limited to the ones a chaos run can prove.
+   `--fail-on high` turns findings into a CI gate. It also maps
+   dependencies from `http://<service>[:port]` references in container
+   env and writes the starter config.
+2. **Validate and plan.** `validate` loads the schema and checks that
+   manifest namespaces agree with `target.namespace`. `plan` prints the
+   rendered Chaos Mesh objects.
+3. **Prepare.** `run` creates a k3d cluster. Installing Chaos Mesh,
+   deploying the application, and (optionally) installing Prometheus
+   run in parallel, then `run` waits for every Deployment, StatefulSet,
+   and DaemonSet to roll out. On CI, cluster creation takes 19 to 23
+   seconds and this step 14 to 17 more.
+4. **Baseline.** First, each probe samples until it answers (three good
+   HTTP samples in a row), for up to `target.ready_timeout_s`. Those
+   samples are discarded, because a finished rollout does not yet mean
+   the NodePort path answers. Then every probe samples for
+   `duration_s`. If the baseline already breaches an SLO, no fault is
+   injected, every experiment is
+   recorded as skipped, and the gate fails. Testing resilience from an
+   unhealthy start proves nothing. This is the steady-state hypothesis
+   check from the
+   [Principles of Chaos Engineering](https://principlesofchaos.org),
+   run before the method as in Chaos Toolkit.
+5. **Inject, one fault at a time.** Probes sample continuously on
+   background threads. For each experiment, `run` applies the Chaos
+   Mesh object and confirms injection from its status records (every
+   target must report `injectedCount > 0`). It holds for `duration_s`,
+   deletes the object, and waits for Chaos Mesh to undo the fault. Then
+   it waits until every probe is healthy again (three consecutive good
+   HTTP samples), up to `gate.recovery_timeout_s`, before the next
+   fault starts.
+6. **Recovery window.** After the last fault, probes run once more, and
+   the result is compared with this run's own baseline.
+7. **Analyze, score, gate** ([below](#how-results-are-measured)).
+8. **Harden.** For every fault the service did not withstand, the
+   report lists what broke, the static findings on the targeted
+   workloads that explain it, and the catalog's hardening steps.
+9. **Regress.** The score is compared with the last green run's report
+   on the default branch.
 
-Each HTTP probe and each PromQL probe runs three windows: `baseline`,
-`during`, and `recovery`.
+The cluster is deleted at the end, including after errors, unless you
+pass `--keep-cluster`.
 
-HTTP success is a response status in `[200, 400)`. HTTP p99 is the
-nearest-rank index `round(0.99 * (n - 1))` over **successful** samples
-only. A timeout or a 5xx is an availability miss. It lowers the success
-rate and it is not a latency sample. If every sample failed, p99 is 0
-and the success rate is 0%. A window with zero samples is a breach and
-scores as 0%.
+## How results are measured
 
-PromQL uses an instant query. The result must be a scalar or a vector
-of exactly one series. Anything else is a failed sample. A sample passes
-when the value is within `min` and `max` (at least one bound is
-required).
+Every probe sample records when its request started. An experiment owns
+the samples from its start until it settled, meaning every probe was
+healthy again after the fault was removed. Faults run one after
+another, so windows never overlap and one fault's tail is never blamed
+on the next fault.
 
-Baseline and recovery windows stop when `duration_s` ends. They do not
-sleep another full interval past that deadline.
+For each experiment and probe:
 
-## Gate
+| Measure | Definition |
+|---|---|
+| Availability | good samples / all samples in the experiment's window. HTTP is good when the status is 200–399 within `timeout_ms`. PromQL is good when the value is within `min` / `max`. |
+| Latency p50, p95, p99 | nearest rank, `sorted[round(q * (n - 1))]`, over **successful** HTTP samples. Failures count against availability, not latency. |
+| Error-budget burn rate | `(100 - availability) / (100 - SLO)`: how many times faster than allowed the error budget burned. 1.0 means exactly at budget. ([Google SRE Workbook, "Alerting on SLOs"](https://sre.google/workbook/alerting-on-slos/)) |
+| Time to recover | from the first failed sample to the first sample of the healthy streak that closed the window. 0 if nothing failed. |
 
-`gate.evaluate` fails the run (exit 1) when any of these hold:
+A fault window in CI holds tens of samples (8 s at 5 per second is
+about 40), so its "p99" is close to the slowest request. That makes the
+latency assertion stricter than a production p99, never looser. For a
+statistically meaningful p99, probe faster or hold the fault longer
+(100 or more samples).
 
-1. Experiment success rate is below `gate.min_pass_rate_pct`
-   (default 100). Status `succeeded` counts. `skipped` and `failed` do
-   not.
-2. `gate.fail_on_probe_breach` is true (default) and any window breaches
-   its SLO: HTTP success or p99, Prometheus success, or zero samples.
-3. `gate.require_steady_state_return` is true (default) and recovery
-   does not come back to this run's baseline. The comparison runs only
-   when both windows exist and both collected samples. A success-rate
-   drop of 10 points or less still counts as returned. HTTP p99 still
-   counts as returned unless it rose by at least 100ms and is at least
-   1.5 times the baseline.
+Each experiment then has binary **assertions** per probe:
 
-The Markdown report has a "Steady state returned" table either way.
-Set `require_steady_state_return: false` to record the comparison
-without failing.
+- availability met the SLO;
+- p99 met the SLO (HTTP probes with `latency_p99_ms`);
+- the probe recovered after the fault was removed, within
+  `gate.recovery_timeout_s`.
 
-`gate.tier` sets the default regression tolerance when
-`max_score_drop` is omitted:
+An experiment **passes** when it was injected and every assertion held.
+
+## Resilience score: definition and rationale
+
+```text
+score = sum(weight_i * probe_success_pct_i) / sum(weight_i)
+
+probe_success_pct_i = 100 * assertions that held / assertions checked   (experiment i)
+                    = 0    if the fault was skipped, never injected, or could not be removed
+```
+
+`weight` is each experiment's importance, 0 to 10 (default 10). The
+model is recorded in every report as `weighted-probe-success/v1`.
+
+Why this model:
+
+- **It is the industry definition.** LitmusChaos computes its resilience
+  score as the weighted average of each fault's probe success
+  percentage, with weights 0–10. Harness Chaos Engineering uses the
+  same model. Anyone who knows those tools can read the number.
+- **No tuning constants.** Every lost point traces to a named
+  experiment, probe, and assertion. The report lists "score points
+  lost" per experiment, so 100 means every assertion held under every
+  fault.
+- **No credit without proof.** A fault that did not inject, or that
+  Chaos Mesh could not undo, scores 0. A run cannot raise its score by
+  not running an experiment.
+
+What it replaced, and why: the previous score was
+`60 * experiment_pass_rate + 25 * probe_success_rate + 15 * (1 - min(1, breaches/5))`.
+It had three problems:
+
+- The weights were arbitrary.
+- 60 of the 100 points measured whether the Chaos Mesh object finished,
+  which is a tooling signal, not a resilience one. On current runner
+  kernels, network faults "finished" without ever injecting and earned
+  full marks.
+- Averaging probe success over the baseline, during, and recovery
+  windows let a long healthy baseline hide a short total outage.
+
+Reports carry `score.model`. `regression` treats a model change as a
+new baseline, not a regression.
+
+The score is not the gate. The gate checks absolute SLOs; the score
+summarizes them and feeds the regression check.
+
+## Gate and regression
+
+`run` exits 1 (gate failed) when any of these hold:
+
+1. An experiment did not succeed (`gate.min_pass_rate_pct`, default
+   100). Not injected, not removable, or skipped all count as failures.
+2. `gate.fail_on_probe_breach` (default true) and any assertion failed
+   in any experiment's window, or the baseline or recovery window
+   breached its SLO, or a window has no samples.
+3. `gate.require_steady_state_return` (default true) and the recovery
+   window did not come back to this run's baseline. That means success
+   rate more than 10 points lower, or median HTTP latency at least
+   100 ms and 50% slower. The comparison uses the median because a
+   window of a few dozen samples has a p99 equal to its slowest
+   request. The recovery window's p99 is still held to the SLO by
+   rule 2.
+4. `gate.min_resilience_score` is set and the score is below it.
+
+`regression` compares the score with the last green report. The allowed
+drop comes from `gate.max_score_drop`, or else from `gate.tier`:
 
 | Tier | Max score drop |
 |---|---:|
@@ -317,132 +348,288 @@ without failing.
 | `standard` | 5 |
 | `best-effort` | 15 |
 
-An explicit `max_score_drop` overrides the tier.
+It also prints what moved: experiments added, removed, or changed
+status, probe windows that lost 5 or more success points, and p99 that
+rose by at least 50 ms and 20%. A missing baseline is not a failure
+(first run).
 
-## Score
+## Fault catalog
 
-```text
-score = 60 * experiment_pass_rate
-      + 25 * probe_success_rate
-      + 15 * (1 - min(1, breaches / 5))
+Use a template instead of a raw CRD spec:
+
+```yaml
+experiments:
+  - name: inventory-slow
+    template: network-delay
+    selector: { app: inventory }          # pods in target.namespace
+    args: { latency: 2s, to: { app: api } }
+    duration_s: 15
+    weight: 10                            # 0-10, importance in the score
 ```
 
-`experiment_pass_rate` is the fraction of experiments that succeeded.
-`probe_success_rate` is the average success rate across probe windows,
-or 1 when there are no windows. `breaches` is the gate's breach count,
-capped at 5 inside the penalty. The weights are constants in
-`chaos_ci_runner/score.py`. They are not learned.
-
-## Regression
-
-`chaos-ci-runner regression` subtracts the baseline score from the
-current score. A drop greater than `max_score_drop` is exit 1.
-
-The same command prints what moved, and those lines do not themselves
-fail the job:
-
-- An experiment was added, removed, or changed status.
-- A probe window lost at least 5 success points.
-- A probe window's p99 rose by at least 50ms and by at least 20%.
-
-Non-numeric scores, including booleans, are treated as missing (exit 2
-on the current report). A baseline with no score is accepted and does
-not fail the build.
-
-The reusable workflow and the self-test both take the baseline from
-the previous successful artifact named `chaos-report` on the default
-branch. There is no database behind that.
-
-## CI in this repository
-
-Two workflows, on purpose.
-
-| Workflow | Required to merge? | What it runs |
+| Template | Chaos Mesh kind | Exercises |
 |---|---|---|
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | yes, context `lint + unit tests` | ruff, `pytest`, `chaos-ci-runner version`, `validate` on `examples/nginx/chaos.yaml`. Timeout 5 minutes. |
-| [`.github/workflows/self-test.yml`](.github/workflows/self-test.yml) | no | `doctor`, full `run` of `examples/nginx`, then regression against the last green self-test artifact. |
+| `pod-kill` | PodChaos | redundancy, readiness gating, restart time (`grace_period_s` > 0 is a graceful eviction) |
+| `pod-failure` | PodChaos | redundancy during a sustained instance outage (`mode: all` is a full dependency outage) |
+| `container-kill` | PodChaos | process restart, startup time, sidecar independence |
+| `network-delay` | NetworkChaos | client timeouts, latency budgets, pool sizing (`to` limits it to traffic toward one service) |
+| `network-loss` | NetworkChaos | retries, retransmission tolerance, timeouts |
+| `network-partition` | NetworkChaos | dependency outage handling, fallbacks, readiness independence |
+| `http-error` | HTTPChaos | callers' error handling, retries, circuit breakers, fallbacks |
+| `http-delay` | HTTPChaos | callers' timeouts, latency budgets, circuit breakers |
+| `http-abort` | HTTPChaos | callers' handling of connection resets |
+| `cpu-stress` | StressChaos | CPU headroom, throttling, autoscaling |
+| `memory-stress` | StressChaos | memory limits, OOM behavior, restart recovery |
+| `time-skew` | TimeChaos | token expiry, certificate checks, cache TTLs |
 
-`ci` installs with `uv venv --clear` so setup-uv v5 and v7 both work,
-and it cancels a superseded run on the same ref. Python in CI is 3.11.
+Every template is injected and removed on real Chaos Mesh by the
+`catalog` CI scenario. In the run above, all 12 injected within 0.1–1.2
+seconds. Arguments, defaults, and the hardening steps per fault are in
+[docs/fault-catalog.md](docs/fault-catalog.md), which is generated from
+the code (`chaos-ci-runner catalog --format markdown`). Raw Chaos Mesh
+specs (`kind:` + `spec:`) still work for anything the catalog does not
+cover, and the report maps them to catalog entries where it can.
 
-`self-test` runs on every push to `main`, on `workflow_dispatch`, and
-on pull requests that change `chaos_ci_runner/**`, `examples/**`, the
-`Dockerfile`, or the cluster workflows and actions. Recent successful
-nginx self-tests finished in 3m25s and 3m41s:
-[run 39050839953](https://github.com/sanjeev0120test/chaos-ci-runner/actions/runs/39050839953),
-[run 39054701941](https://github.com/sanjeev0120test/chaos-ci-runner/actions/runs/39054701941).
+## Writing chaos.yaml
 
-[`.github/workflows/auto-merge.yml`](.github/workflows/auto-merge.yml)
-squash-merges a non-draft pull request after `ci` succeeds on
-`pull_request`. The merge uses the workflow token, and GitHub does not
-start `push` workflows for that token, so the job then dispatches `ci`
-and `self-test` on `main`.
+The shop's config, abbreviated
+([full file](examples/shop/chaos.yaml)):
 
-Pinned CLIs, in
-[`.github/actions/setup-cluster-tools`](.github/actions/setup-cluster-tools/action.yml)
-and the `Dockerfile`: kubectl `v1.30.4`, Helm `v3.15.4`, k3d `v5.7.4`.
-Dependabot opens weekly bumps for GitHub Actions and pip. Those pull
-requests go through the same required check.
+```yaml
+cluster:
+  port_mappings: ["30081:30081@server:0"]     # NodePort -> runner localhost
 
-## Repository map
+target:
+  manifest: ./k8s                             # file, directory, or kustomization
+  namespace: shop
+
+steady_state:
+  hypothesis: Checkout keeps answering 200 within 500 ms while ...
+  http_probes:
+    - name: checkout
+      url: http://localhost:30081/checkout?sku=sku-1
+      success_rate_pct: 99
+      latency_p99_ms: 500
+      timeout_ms: 2000
+
+experiments:
+  - name: inventory-pod-crash
+    template: pod-kill
+    selector: { app: inventory }
+    duration_s: 8
+  - name: inventory-outage
+    template: pod-failure
+    selector: { app: inventory }
+    args: { mode: all }
+    duration_s: 8
+
+gate:
+  tier: standard
+  recovery_timeout_s: 20
+  min_resilience_score: 90
+```
+
+Prometheus probes (PromQL with `min`/`max` bounds) are available with
+`observability.prometheus: true`. Every field is described in
+[docs/chaos-yaml-reference.md](docs/chaos-yaml-reference.md).
+
+## Examples
+
+| Directory | What it shows |
+|---|---|
+| [`examples/shop`](examples/shop) | Application-level chaos. [`k8s/shop.py`](examples/shop/k8s/shop.py) (standard library only) implements per-attempt timeouts (150 ms), one retry with full-jitter backoff, a circuit breaker (opens after 5 consecutive failed calls, tries again after 2 s), a last-good-answer fallback marked `degraded`, dependency-independent readiness, and a drain on SIGTERM. [`fragile/`](examples/shop/fragile) is a kustomize overlay that turns them off. `tests/test_shop_example.py` runs the real service code against a fake inventory. |
+| [`examples/nginx`](examples/nginx) | Infrastructure faults (pod kill, network delay) against a stateless web server. |
+| [`examples/catalog`](examples/catalog) | Every catalog template once against the shop. An injection check, not a resilience verdict. |
+
+Run the shop yourself (Linux with Docker, kubectl, Helm, and k3d):
+
+```bash
+chaos-ci-runner run --config examples/shop/chaos.yaml         # exit 0
+chaos-ci-runner run --config examples/shop/chaos.fragile.yaml # exit 1
+```
+
+## Reports
+
+`run` writes these to `--report-dir` (default `reports/`):
+
+| File | Contents |
+|---|---|
+| `report.json` | Schema 2: experiments with `injected_at` / `settled_at`, probe windows, per-experiment `analysis`, `recommendations`, `static` findings, `gate`, `score` (with model and per-experiment parts), and `policy`. |
+| `report.md` | Verdict and reasons, score and points lost per experiment, an experiment impact table, "What to harden", static findings, and the steady-state comparison. Posted as the PR comment and the job summary. |
+| `junit.xml` | One test case per experiment plus one for the gate. Failures carry the broken assertions and the fixes, so CI test tabs show them. |
+| `diagnostics/` | On a gate failure or infrastructure error: pods, events, chaos objects, and controller and daemon logs. |
+
+## CI: this repository and yours
+
+**Reusable workflow** for your repository:
+[`chaos-reusable.yml`](.github/workflows/chaos-reusable.yml).
+
+| Input | Default | Meaning |
+|---|---|---|
+| `config` | required | path to `chaos.yaml` in the caller repository |
+| `chaos_ci_runner_ref` | `main` | git ref of this package to install |
+| `report_dir` | `reports` | where reports are written |
+| `runner_os` | `ubuntu-latest` | GitHub-hosted runner |
+| `comment_on_pr` | `true` | upsert one PR comment with the report |
+
+It runs `doctor`, then `run`. It downloads the last green
+`chaos-report` artifact from the default branch, runs `regression`,
+uploads `reports/` as `chaos-report`, and upserts the PR comment. It
+needs `contents: read`, `actions: read`, and `pull-requests: write`. The
+job timeout is 20 minutes. Other CI systems can run the same commands;
+the contract is the exit code plus the report files.
+
+**This repository** has two workflows:
+
+| Workflow | Runs on | What | Measured |
+|---|---|---|---|
+| [`ci`](.github/workflows/ci.yml) (required) | every PR and push | ruff, unit tests, CLI smoke (`catalog`, `validate` of every example, `discover --fail-on low` on the shop) | ~25 s job, ~45 s wall |
+| [`self-test`](.github/workflows/self-test.yml) | runner, example, or workflow changes; every push to `main` | four parallel end-to-end jobs on real k3d + Chaos Mesh | ~2.5 min wall |
+
+The self-test scenarios:
+
+| Scenario | Expectation | Job time |
+|---|---|---|
+| `nginx` | gate passes | 81 s |
+| `shop` | gate passes, score 100 | 109 s |
+| `shop-fragile` | gate **must fail**, with every fault injected | 99 s |
+| `catalog` | all 12 templates inject and are removed | 137 s |
+
+Every scenario fails if any experiment never injected its fault. The
+passing scenarios also run `regression` against the last green run on
+`main`.
+
+What keeps it fast:
+
+- Chaos Mesh, the application, and Prometheus install in parallel.
+- Chaos Mesh 2.8.10 is installed lean: one controller, no leader
+  election, no dashboard, no profiling, no DNS server unless a DNSChaos
+  experiment needs it, and no `helm --wait` (readiness is checked once,
+  at the end).
+- Tool binaries are cached per version.
+- Faults give up after 30 seconds without injection, instead of waiting
+  out the whole budget.
+- Scenarios run as a parallel matrix.
+- `ci` installs with uv and cancels superseded runs.
+
+Pinned tools: k3s `v1.36.8-k3s1`, kubectl `v1.36.8`, Helm `v3.22.2`,
+k3d `v5.9.0`, and Chaos Mesh `2.8.10`. They live in
+[`setup-cluster-tools`](.github/actions/setup-cluster-tools/action.yml),
+the [`Dockerfile`](Dockerfile), and the config default.
+
+## Running Chaos Mesh on GitHub-hosted runners
+
+Current `ubuntu-latest` runners use 7.x kernels (`7.0.0-*-azure` and
+`-aws`). Out of the box, Chaos Mesh network and HTTP faults fail there.
+This project handles three problems:
+
+1. **No legacy `ip_tables` module.** The chaos daemon uses
+   `iptables-legacy`, so every NetworkChaos failed with "unable to set
+   ip tables chains". After the Helm install, the daemon's command is
+   wrapped to switch the `iptables` alternatives to the nft backend.
+   The patch is a JSON patch on the DaemonSet and is idempotent.
+2. **Modules cannot be loaded from inside k3d.** The k3d node container
+   has no `/lib/modules`, so the daemon cannot `modprobe`. The
+   `setup-cluster-tools` action loads `sch_netem`, the ipset and TPROXY
+   matches, and `ebtables` / `ebtable_broute` / `ebt_redirect` on the
+   runner host. If any are missing it installs
+   `linux-modules-extra-$(uname -r)`, and it warns about modules that
+   are still unavailable.
+3. **False success.** Chaos Mesh sets the phase to `Stop` when the
+   duration elapses, even if nothing was injected. The engine counts an
+   experiment as succeeded only after every target reports an
+   injection. It appends the daemon's own error (for example
+   `netem missing`) to the failure message, and fails an experiment
+   whose fault Chaos Mesh could not undo.
+
+## Limitations
+
+- **HTTPChaos measures the proxy as well as your code.** The `http-*`
+  templates put chaos-tproxy in front of the container port, and
+  kubelet probes go through it. On GitHub-hosted runners the proxy
+  handled only part of the new connections; the rest timed out,
+  kubelet probes included. The target was restarted mid-fault, the
+  proxy exited with it, and the port stayed redirected to nothing. The templates do inject (the `catalog` scenario checks
+  that), but the shop uses `network-delay` with `to` and `pod-failure`
+  for its dependency faults because those measure the caller cleanly.
+- **A CI cluster is not production.** One k3s node, small workloads,
+  synthetic probe traffic (5 requests per second in the examples).
+  This finds missing resilience patterns and regressions early. It
+  does not replace load tests or game days on real infrastructure, and
+  it must not be pointed at a production cluster.
+- **Node-level faults are out of scope** for a single-node k3d cluster:
+  node drain, zone loss, and kernel faults. Topology spread is only
+  checked statically (CCR007).
+- **The Litmus engine is experimental.** It runs ChaosHub experiments
+  as Jobs (`litmuschaos/go-runner:3.10.0`) without the Litmus operator,
+  and the self-test does not exercise it. Everything measured above is
+  Chaos Mesh.
+- **The score summarizes the probes you write.** A run with weak probes
+  scores high. `discover`'s starter config says so in its header.
+
+## Command line
+
+| Command | Cluster? | What it does |
+|---|---|---|
+| `discover -m PATH [-n NS] [-o chaos.yaml] [--fail-on high]` | no | Static findings, dependency map, starter config. `--format json` for tooling. |
+| `catalog [--format text\|json\|markdown]` | no | The fault templates and their arguments. |
+| `validate --config chaos.yaml` | no | Schema, names, and namespace agreement with the manifests. |
+| `plan --config chaos.yaml` | no | The Chaos Mesh objects `run` would apply. |
+| `schema` | no | JSON Schema for `chaos.yaml`. |
+| `doctor` | no | Checks Docker (the daemon must answer), kubectl, Helm, and k3d. |
+| `run --config chaos.yaml [-o reports] [--keep-cluster] [-v]` | yes | The full pipeline. |
+| `regression --current R.json --baseline B.json [--config chaos.yaml \| --max-drop N]` | no | Score drop against a baseline, plus what moved. |
+| `version` | no | Prints the package version. |
+
+Exit codes for `run`, `regression`, and `discover --fail-on`:
+
+| Code | Meaning |
+|---:|---|
+| 0 | passed (or no baseline yet for `regression`) |
+| 1 | gate failed, score dropped too far, or findings at or above `--fail-on` |
+| 2 | invalid config, missing tool, or an infrastructure error |
+
+## Repository map and local development
 
 ```text
 chaos_ci_runner/
-  cli.py            commands and the run sequence
-  config.py         chaos.yaml schema and path resolution
-  cluster.py        k3d up / down
-  engines/base.py   kubectl apply, delete, rollout status
-  engines/chaos_mesh.py
-  engines/litmus.py experimental Job adapter
-  observability.py  Prometheus Helm install
-  probes.py         HTTP and PromQL windows
-  steady_state.py   recovery versus this run's baseline
-  gate.py           pass/fail
-  score.py          0–100 score
-  regression.py     score diff and the lines that name what moved
-  report.py         report.json, report.md, size cap
-  shell.py          the only subprocess wrapper
-examples/nginx/     the self-test workload and chaos.yaml
-docs/               architecture, schema reference, roadmap
-tests/              unit tests
+  cli.py              commands and the run sequence
+  config.py           chaos.yaml schema (pydantic v2, extra: forbid)
+  discover.py         static checks, dependency map, starter config
+  catalog.py          fault templates -> Chaos Mesh specs, hardening steps
+  cluster.py          k3d up / down
+  engines/chaos_mesh.py   install, inject, verify, remove (+ runner fixes)
+  engines/litmus.py   experimental Job adapter
+  probes.py           HTTP and PromQL sampling, settle wait
+  analysis.py         per-experiment SLIs, assertions, recommendations
+  score.py            weighted probe-success score
+  gate.py             pass/fail
+  steady_state.py     recovery versus this run's baseline
+  regression.py       score diff and what moved
+  report.py           report.json, report.md, junit.xml
+  observability.py    optional Prometheus install
+examples/             shop (hardened + fragile), nginx, catalog
+docs/                 architecture, chaos.yaml reference, fault catalog, roadmap
+tests/                unit tests, including the shop's resilience patterns
 ```
-
-Further reading:
-
-- [docs/architecture.md](docs/architecture.md) — module boundaries and engine behavior
-- [docs/chaos-yaml-reference.md](docs/chaos-yaml-reference.md) — every field
-- [docs/roadmap.md](docs/roadmap.md) — what shipped in 0.5, 0.6, and 0.7, and what is not built
-
-## Local checks
 
 ```bash
-ruff check chaos_ci_runner tests
-ruff format --check chaos_ci_runner tests
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+ruff check chaos_ci_runner tests examples && ruff format --check chaos_ci_runner tests examples
 pytest -q
-chaos-ci-runner validate --config examples/nginx/chaos.yaml
-chaos-ci-runner plan --config examples/nginx/chaos.yaml
+chaos-ci-runner validate --config examples/shop/chaos.yaml
+chaos-ci-runner plan --config examples/shop/chaos.yaml
 ```
 
-`plan` and `validate` do not need Docker. `run` does. The Docker image
-in the `Dockerfile` pins the same CLIs and expects the host Docker
-socket (`-v /var/run/docker.sock:/var/run/docker.sock`) because k3d
-creates the cluster on the host daemon.
+Python 3.11+. `run` needs Linux with Docker, kubectl, Helm, and k3d.
+Everything else runs anywhere. The `Dockerfile` pins the same CLIs and
+expects the host Docker socket, because k3d creates the cluster on the
+host daemon.
 
-## Operating notes
-
-- Review `chaos.yaml` as a contract. Thresholds and selectors are the
-  product, not a comment.
-- Keep `doctor` in front of `run`. The reusable workflow already does.
-- Require `ci` before merge. Watch `self-test` on `main` for the
-  cluster signal. Do not make the cluster job a required check unless
-  the queue can absorb several minutes per pull request.
-- Keep artifact retention long enough that the next run can still
-  download `chaos-report`. If it cannot, regression skips and the job
-  stays green. That is a first-run behavior, not a pass.
-- Add one experiment or one probe at a time. A red run then points at
-  the change, which is also what the regression lines are for.
-- Do not point this at a production cluster. `run` creates and deletes
-  a k3d cluster named `ccr-` plus eight hex characters.
+Further reading: [architecture](docs/architecture.md),
+[chaos.yaml reference](docs/chaos-yaml-reference.md),
+[fault catalog](docs/fault-catalog.md), [roadmap](docs/roadmap.md).
 
 ## License
 

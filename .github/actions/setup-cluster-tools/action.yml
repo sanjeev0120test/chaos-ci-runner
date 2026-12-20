@@ -5,22 +5,26 @@ inputs:
   kubectl-version:
     description: kubectl release tag
     required: false
-    default: v1.30.4
+    default: v1.36.8
   helm-version:
     description: Helm release tag
     required: false
-    default: v3.15.4
+    default: v3.22.2
   k3d-version:
     description: k3d release tag
     required: false
-    default: v5.7.4
+    default: v5.9.0
+  kernel-modules:
+    description: Space-separated kernel modules to load on the runner. Empty skips the step.
+    required: false
+    default: sch_netem sch_tbf sch_prio cls_basic em_ipset ip_set ip_set_hash_net xt_set xt_TPROXY xt_socket ebtables ebtable_broute ebt_redirect
 
 runs:
   using: composite
   steps:
     - name: Restore cached CLIs
       id: cache
-      uses: actions/cache@v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.local/bin
         key: ccr-tools-${{ inputs.kubectl-version }}-${{ inputs.helm-version }}-${{ inputs.k3d-version }}-linux-amd64
@@ -56,3 +60,28 @@ runs:
     - name: Put CLIs on PATH
       shell: bash
       run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+    # k3d nodes share the runner kernel. NetworkChaos needs netem/tbf and
+    # ipset; HTTPChaos needs TPROXY. Some runner kernels ship these only in
+    # linux-modules-extra, and without them the fault silently never injects.
+    - name: Load kernel modules for network and HTTP faults
+      if: inputs.kernel-modules != ''
+      shell: bash
+      env:
+        MODULES: ${{ inputs.kernel-modules }}
+      run: |
+        set -uo pipefail
+        missing=()
+        for m in $MODULES; do sudo modprobe "$m" 2>/dev/null || missing+=("$m"); done
+        if [ "${#missing[@]}" -gt 0 ]; then
+          pkg="linux-modules-extra-$(uname -r)"
+          echo "kernel $(uname -r) lacks ${missing[*]}; installing $pkg"
+          sudo apt-get install -y -qq --no-install-recommends "$pkg" >/dev/null 2>&1 \
+            || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "$pkg" >/dev/null; }
+          still=()
+          for m in "${missing[@]}"; do sudo modprobe "$m" 2>/dev/null || still+=("$m"); done
+          if [ "${#still[@]}" -gt 0 ]; then
+            echo "::warning::kernel modules unavailable: ${still[*]}. Faults that need them will not inject."
+          fi
+        fi
+        echo "kernel $(uname -r); loaded: $(lsmod | awk 'NR>1{print $1}' | grep -xE "$(echo $MODULES | tr ' ' '|')" | sort | tr '\n' ' ')"

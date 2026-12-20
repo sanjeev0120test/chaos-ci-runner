@@ -34,10 +34,10 @@ jobs:
           uv pip install -e ".[dev]"
 
       - name: Ruff check
-        run: uv run ruff check chaos_ci_runner tests
+        run: uv run ruff check chaos_ci_runner tests examples
 
       - name: Ruff format check
-        run: uv run ruff format --check chaos_ci_runner tests
+        run: uv run ruff format --check chaos_ci_runner tests examples
 
       - name: Pytest
         run: uv run pytest -q
@@ -45,4 +45,9 @@ jobs:
       - name: CLI smoke
         run: |
           uv run chaos-ci-runner version
-          uv run chaos-ci-runner validate --config examples/nginx/chaos.yaml
+          uv run chaos-ci-runner catalog > /dev/null
+          for cfg in examples/*/chaos*.yaml; do
+            uv run chaos-ci-runner validate --config "$cfg" > /dev/null
+          done
+          uv run chaos-ci-runner discover -m examples/shop/k8s -n shop --fail-on low
+          uv run chaos-ci-runner discover -m examples/nginx/manifest.yaml

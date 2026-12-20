@@ -1,9 +1,18 @@
 name: self-test
 
-# Full cluster pipeline. It is not a merge requirement: the pull-request
-# gate is the `ci` workflow, which stays on the order of a minute.
-# This job runs when the runner, the sample, or the cluster workflow changes,
-# and on every push to main.
+# Full cluster pipeline, one parallel job per scenario. It is not a merge
+# requirement: the pull-request gate is the `ci` workflow, which stays on
+# the order of a minute. This runs when the runner, the examples, or the
+# cluster workflow changes, and on every push to main.
+#
+#   nginx         infrastructure faults against a stateless web server
+#   shop          application faults against a service built to survive them
+#   shop-fragile  the same faults against the same service without its
+#                 resilience patterns; the gate must fail, with every fault
+#                 injected, or the experiments are not telling the two apart
+#   catalog       every fault template once; each must inject and be removed
+#
+# Every scenario also fails if any experiment never injected its fault.
 
 on:
   push:
@@ -14,6 +23,7 @@ on:
     paths:
       - "chaos_ci_runner/**"
       - "examples/**"
+      - "pyproject.toml"
       - "Dockerfile"
       - ".github/workflows/self-test.yml"
       - ".github/workflows/chaos-reusable.yml"
@@ -29,9 +39,29 @@ concurrency:
 
 jobs:
   end-to-end:
-    name: end-to-end against examples/nginx
+    name: e2e ${{ matrix.scenario }}
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: nginx
+            config: examples/nginx/chaos.ci.yaml
+            expect: pass
+          - scenario: shop
+            config: examples/shop/chaos.yaml
+            expect: pass
+          - scenario: shop-fragile
+            config: examples/shop/chaos.fragile.yaml
+            expect: fail
+          - scenario: catalog
+            config: examples/catalog/chaos.yaml
+            expect: inject
+    env:
+      CONFIG: ${{ matrix.config }}
+      EXPECT: ${{ matrix.expect }}
+      ARTIFACT: chaos-report-${{ matrix.scenario }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -54,13 +84,25 @@ jobs:
 
       - name: Run chaos pipeline
         run: |
-          uv run chaos-ci-runner run \
-            --config examples/nginx/chaos.ci.yaml \
-            --report-dir reports \
-            --verbose
+          set +e
+          uv run chaos-ci-runner run --config "$CONFIG" --report-dir reports --verbose
+          code=$?
+          set -e
+          want=0
+          if [ "$EXPECT" = fail ]; then want=1; fi
+          if [ "$code" -ne "$want" ]; then
+            echo "::error::expected exit $want ($EXPECT); got exit $code"
+            exit 1
+          fi
+          uninjected=$(jq -r '[.experiments[] | select(.injected_at == null) | .name] | join(", ")' reports/report.json)
+          if [ -n "$uninjected" ]; then
+            echo "::error::never injected: $uninjected; the run proves nothing about them"
+            exit 1
+          fi
+          echo "exit $code as expected with every fault injected; score $(jq .score.score reports/report.json)"
 
       - name: Fetch previous successful run as baseline (best-effort)
-        if: always()
+        if: matrix.expect == 'pass'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -78,33 +120,29 @@ jobs:
             echo "fetching baseline from run $PREV_RUN"
             gh run download "$PREV_RUN" \
               --repo "${{ github.repository }}" \
-              --name chaos-report \
-              --dir baseline || echo "no baseline available (first run on main?)"
+              --name "$ARTIFACT" \
+              --dir baseline || echo "no $ARTIFACT artifact in run $PREV_RUN"
           else
             echo "no previous successful self-test on main yet; skipping baseline"
           fi
-          ls -la baseline/ || true
 
       - name: Resilience regression check
-        if: success()
+        if: matrix.expect == 'pass'
         run: |
-          if [ -f baseline/report.json ]; then
-            base_cfg="$(jq -r '.config // empty' baseline/report.json)"
-            if [ "$base_cfg" != "examples/nginx/chaos.ci.yaml" ]; then
-              echo "baseline is from another config; skipping regression check"
-            else
-              uv run chaos-ci-runner regression \
-                --current reports/report.json \
-                --baseline baseline/report.json \
-                --config examples/nginx/chaos.ci.yaml
-            fi
-          else
+          if [ ! -f baseline/report.json ]; then
             echo "baseline missing; skipping regression check (acceptable on first run)"
+          elif [ "$(jq -r '.config // empty' baseline/report.json)" != "$CONFIG" ]; then
+            echo "baseline is from another config; skipping regression check"
+          else
+            uv run chaos-ci-runner regression \
+              --current reports/report.json \
+              --baseline baseline/report.json \
+              --config "$CONFIG"
           fi
 
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: chaos-report
+          name: ${{ env.ARTIFACT }}
           path: reports/

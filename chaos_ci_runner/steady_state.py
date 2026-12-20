@@ -4,6 +4,12 @@ An absolute SLO can stay green while the service is still far from the
 steady state measured before chaos. Recovery has to come back to that
 baseline. The band is wide enough that one or two missed samples do not
 fail a healthy service, and tight enough that a service left down does.
+
+Latency is compared on the median. A window holds a few dozen samples,
+so its p99 is its slowest request, and one slow request (a circuit
+breaker's trial call, a cold connection) is not a service that failed
+to return. The recovery window's tail is still held to the absolute
+p99 SLO by the gate.
 """
 
 from __future__ import annotations
@@ -15,8 +21,8 @@ from chaos_ci_runner.probes import ProbeWindow
 # Percentage points. A 10-sample window can miss one sample and still return.
 SUCCESS_DROP_POINTS = 10.0
 # Milliseconds and ratio, both required, so a small jitter is not a miss.
-P99_INCREASE_MS = 100.0
-P99_RATIO = 1.5
+MEDIAN_INCREASE_MS = 100.0
+MEDIAN_RATIO = 1.5
 
 
 @dataclass
@@ -70,17 +76,17 @@ def assess_recovery(windows: list[ProbeWindow]) -> list[RecoveryCheck]:
                 returned=success_drop <= SUCCESS_DROP_POINTS,
             )
         )
-        if kind == "http" and baseline.latency_p99_ms > 0 and recovery.latency_p99_ms > 0:
-            slower_ms = recovery.latency_p99_ms - baseline.latency_p99_ms
-            ratio_hit = recovery.latency_p99_ms >= baseline.latency_p99_ms * P99_RATIO
+        if kind == "http" and baseline.latency_p50_ms > 0 and recovery.latency_p50_ms > 0:
+            slower_ms = recovery.latency_p50_ms - baseline.latency_p50_ms
+            ratio_hit = recovery.latency_p50_ms >= baseline.latency_p50_ms * MEDIAN_RATIO
             checks.append(
                 RecoveryCheck(
                     probe=name,
                     kind=kind,
-                    metric="latency_p99_ms",
-                    baseline=baseline.latency_p99_ms,
-                    recovery=recovery.latency_p99_ms,
-                    returned=not (slower_ms >= P99_INCREASE_MS and ratio_hit),
+                    metric="latency_p50_ms",
+                    baseline=baseline.latency_p50_ms,
+                    recovery=recovery.latency_p50_ms,
+                    returned=not (slower_ms >= MEDIAN_INCREASE_MS and ratio_hit),
                 )
             )
     return checks

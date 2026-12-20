@@ -1,17 +1,20 @@
 """SLO gate evaluation.
 
-Given a list of experiment results and the probe windows captured around
-each one, decide pass/fail and produce a structured `GateOutcome` that
+Given experiment results, probe windows, and the per-experiment impact
+analysis, decide pass/fail and produce a structured `GateOutcome` that
 the report module renders.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from chaos_ci_runner.analysis import ExperimentImpact
 from chaos_ci_runner.config import GateSpec, HttpProbeSpec, PrometheusProbeSpec
 from chaos_ci_runner.engines.base import ExperimentResult
 from chaos_ci_runner.probes import ProbeWindow
+from chaos_ci_runner.score import ResilienceScore
 from chaos_ci_runner.steady_state import RecoveryCheck, assess_recovery
 
 
@@ -55,11 +58,30 @@ class GateOutcome:
         }
 
 
+def steady_state_violation(
+    *,
+    http_probe_specs: Sequence[HttpProbeSpec],
+    prometheus_probe_specs: Sequence[PrometheusProbeSpec],
+    windows: Sequence[ProbeWindow],
+) -> str | None:
+    """Why these windows are outside their SLOs, or None when they are inside."""
+    breaches = window_breaches(
+        windows=windows,
+        http_probe_specs=http_probe_specs,
+        prometheus_probe_specs=prometheus_probe_specs,
+    )
+    if not breaches:
+        return None
+    return "; ".join(
+        f"{b.probe} {b.window} {b.metric} {b.actual:g} (SLO {b.threshold:g})" for b in breaches
+    )
+
+
 def during_steady_state_lost(
     *,
-    http_probe_specs: list[HttpProbeSpec],
-    prometheus_probe_specs: list[PrometheusProbeSpec],
-    windows: list[ProbeWindow],
+    http_probe_specs: Sequence[HttpProbeSpec],
+    prometheus_probe_specs: Sequence[PrometheusProbeSpec],
+    windows: Sequence[ProbeWindow],
 ) -> str | None:
     """Reason to stop injecting, once a during-window has samples and has breached.
 
@@ -68,88 +90,49 @@ def during_steady_state_lost(
     during = [w for w in windows if w.window == "during" and w.total > 0]
     if not during:
         return None
-    outcome = evaluate(
-        gate=GateSpec(
-            min_pass_rate_pct=0,
-            fail_on_probe_breach=True,
-            require_steady_state_return=False,
-        ),
-        experiments=[
-            ExperimentResult(
-                name="live",
-                engine="chaos-mesh",
-                started_at=0,
-                finished_at=0,
-                status="succeeded",
-            )
-        ],
+    return steady_state_violation(
         http_probe_specs=http_probe_specs,
         prometheus_probe_specs=prometheus_probe_specs,
         windows=during,
     )
-    if outcome.passed:
-        return None
-    return "; ".join(outcome.reasons) or "during-window probe breached its SLO"
 
 
-def evaluate(
+def window_breaches(
     *,
-    gate: GateSpec,
-    experiments: list[ExperimentResult],
-    http_probe_specs: list[HttpProbeSpec],
-    prometheus_probe_specs: list[PrometheusProbeSpec],
-    windows: list[ProbeWindow],
-) -> GateOutcome:
-    """Evaluate gate. Two independent checks:
-
-    1. Experiment success rate must meet `gate.min_pass_rate_pct`.
-    2. If `gate.fail_on_probe_breach`, any probe window that breaches
-       its SLO (HTTP success rate / p99 latency, or Prometheus success
-       rate against PromQL bounds) is a breach. A window that collected
-       no samples is a breach too: the probe did not observe steady state.
-    """
-    total = len(experiments)
-    succeeded = sum(1 for e in experiments if e.succeeded)
-    rate = 100.0 * succeeded / total if total else 0.0
-
-    breaches: list[ProbeBreach] = []
+    windows: Sequence[ProbeWindow],
+    http_probe_specs: Sequence[HttpProbeSpec],
+    prometheus_probe_specs: Sequence[PrometheusProbeSpec],
+) -> list[ProbeBreach]:
+    """SLO breaches of whole windows. A window with no samples is a breach."""
     http_specs = {p.name: p for p in http_probe_specs}
     prom_specs = {p.name: p for p in prometheus_probe_specs}
-
+    breaches: list[ProbeBreach] = []
     for w in windows:
         if w.kind == "http":
             spec = http_specs.get(w.probe)
             if spec is None:
                 continue
             if w.total == 0:
-                breaches.append(
-                    ProbeBreach(
-                        probe=w.probe,
-                        window=w.window,
-                        metric="samples",
-                        threshold=1,
-                        actual=0,
-                    )
-                )
+                breaches.append(ProbeBreach(w.probe, w.window, "samples", 1, 0))
                 continue
             if w.success_rate_pct < spec.success_rate_pct:
                 breaches.append(
                     ProbeBreach(
-                        probe=w.probe,
-                        window=w.window,
-                        metric="success_rate_pct",
-                        threshold=spec.success_rate_pct,
-                        actual=w.success_rate_pct,
+                        w.probe,
+                        w.window,
+                        "success_rate_pct",
+                        spec.success_rate_pct,
+                        w.success_rate_pct,
                     )
                 )
             if w.latency_p99_ms > spec.latency_p99_ms:
                 breaches.append(
                     ProbeBreach(
-                        probe=w.probe,
-                        window=w.window,
-                        metric="latency_p99_ms",
-                        threshold=float(spec.latency_p99_ms),
-                        actual=w.latency_p99_ms,
+                        w.probe,
+                        w.window,
+                        "latency_p99_ms",
+                        float(spec.latency_p99_ms),
+                        w.latency_p99_ms,
                     )
                 )
         elif w.kind == "prometheus":
@@ -157,28 +140,102 @@ def evaluate(
             if pspec is None:
                 continue
             if w.total == 0:
-                breaches.append(
-                    ProbeBreach(
-                        probe=w.probe,
-                        window=w.window,
-                        metric="samples",
-                        threshold=1,
-                        actual=0,
-                    )
-                )
+                breaches.append(ProbeBreach(w.probe, w.window, "samples", 1, 0))
                 continue
             if w.success_rate_pct < pspec.success_rate_pct:
                 breaches.append(
                     ProbeBreach(
-                        probe=w.probe,
-                        window=w.window,
-                        metric="prom_success_rate_pct",
-                        threshold=pspec.success_rate_pct,
-                        actual=w.success_rate_pct,
+                        w.probe,
+                        w.window,
+                        "prom_success_rate_pct",
+                        pspec.success_rate_pct,
+                        w.success_rate_pct,
                     )
                 )
+    return breaches
 
-    recovery = assess_recovery(windows)
+
+def impact_breaches(
+    impacts: Sequence[ExperimentImpact], *, recovery_timeout_s: float
+) -> list[ProbeBreach]:
+    """SLO breaches inside each experiment's own window.
+
+    Judging each fault on its own samples stops a short, deep outage from
+    being averaged away by the healthy minutes around it.
+    """
+    breaches: list[ProbeBreach] = []
+    for impact in impacts:
+        if impact.window_start is None:
+            continue
+        label = f"during:{impact.experiment}"
+        for p in impact.probes:
+            if p.samples == 0:
+                breaches.append(ProbeBreach(p.probe, label, "samples", 1, 0))
+                continue
+            if not p.availability_met:
+                metric = "success_rate_pct" if p.kind == "http" else "prom_success_rate_pct"
+                breaches.append(
+                    ProbeBreach(p.probe, label, metric, p.slo_availability_pct, p.availability_pct)
+                )
+            if (
+                p.kind == "http"
+                and p.latency_p99_ms is not None
+                and p.slo_latency_p99_ms is not None
+                and p.latency_p99_ms > p.slo_latency_p99_ms
+            ):
+                breaches.append(
+                    ProbeBreach(
+                        p.probe, label, "latency_p99_ms", p.slo_latency_p99_ms, p.latency_p99_ms
+                    )
+                )
+            if not p.recovered:
+                breaches.append(
+                    ProbeBreach(
+                        p.probe,
+                        label,
+                        "not_recovered_within_s",
+                        float(recovery_timeout_s),
+                        float(recovery_timeout_s),
+                    )
+                )
+    return breaches
+
+
+def evaluate(
+    *,
+    gate: GateSpec,
+    experiments: Sequence[ExperimentResult],
+    http_probe_specs: Sequence[HttpProbeSpec],
+    prometheus_probe_specs: Sequence[PrometheusProbeSpec],
+    windows: Sequence[ProbeWindow],
+    impacts: Sequence[ExperimentImpact] | None = None,
+    score: ResilienceScore | None = None,
+) -> GateOutcome:
+    """Evaluate the gate.
+
+    1. Experiment success rate must meet `gate.min_pass_rate_pct`.
+    2. If `gate.fail_on_probe_breach`, any SLO breach fails: baseline and
+       recovery windows as a whole, and each experiment's own window when
+       `impacts` is given (otherwise the whole during window). A window
+       with no samples is a breach: the probe did not observe anything.
+    3. If `gate.require_steady_state_return`, recovery must come back to
+       this run's baseline.
+    4. If `gate.min_resilience_score` is set, the score must reach it.
+    """
+    total = len(experiments)
+    succeeded = sum(1 for e in experiments if e.succeeded)
+    rate = 100.0 * succeeded / total if total else 0.0
+
+    scored_windows = [w for w in windows if impacts is None or w.window != "during"]
+    breaches = window_breaches(
+        windows=scored_windows,
+        http_probe_specs=http_probe_specs,
+        prometheus_probe_specs=prometheus_probe_specs,
+    )
+    if impacts is not None:
+        breaches.extend(impact_breaches(impacts, recovery_timeout_s=gate.recovery_timeout_s))
+
+    recovery = assess_recovery(list(windows))
     if gate.require_steady_state_return:
         for check in recovery:
             if check.returned:
@@ -198,7 +255,8 @@ def evaluate(
     if rate < gate.min_pass_rate_pct:
         passed = False
         reasons.append(
-            f"experiment pass rate {rate:.1f}% below required {gate.min_pass_rate_pct:.1f}%"
+            f"only {rate:.1f}% of faults injected and removed cleanly "
+            f"(required {gate.min_pass_rate_pct:.1f}%)"
         )
     if gate.fail_on_probe_breach and breaches:
         passed = False
@@ -211,6 +269,15 @@ def evaluate(
                 f"steady state did not return: {check.probe} {check.metric} "
                 f"{check.baseline:.1f} -> {check.recovery:.1f}"
             )
+    if (
+        gate.min_resilience_score is not None
+        and score is not None
+        and score.score < gate.min_resilience_score
+    ):
+        passed = False
+        reasons.append(
+            f"resilience score {score.score:.1f} below required {gate.min_resilience_score:g}"
+        )
 
     return GateOutcome(
         passed=passed,

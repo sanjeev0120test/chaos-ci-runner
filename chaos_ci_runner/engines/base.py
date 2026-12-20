@@ -25,10 +25,22 @@ class ExperimentResult:
     status: str
     message: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    # When the engine saw the fault take effect, if it can tell.
+    injected_at: float | None = None
+    # When the service was healthy again after the fault was removed, or
+    # when the recovery wait gave up. Samples up to here belong to this
+    # experiment.
+    settled_at: float | None = None
+    recovered: bool | None = None
 
     @property
     def duration_s(self) -> float:
         return max(0.0, self.finished_at - self.started_at)
+
+    @property
+    def impact_window(self) -> tuple[float, float]:
+        end = self.settled_at if self.settled_at is not None else self.finished_at
+        return self.started_at, max(self.started_at, end)
 
     @property
     def succeeded(self) -> bool:

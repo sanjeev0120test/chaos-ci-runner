@@ -222,6 +222,22 @@ def test_namespace_mismatch_names_the_resource() -> None:
     assert namespace_mismatches(text, "other") == []
 
 
+def test_at_least_one_experiment_must_be_scored(tmp_path: Path) -> None:
+    exp = _mesh()
+    exp["weight"] = 0
+    cfg = _write(tmp_path, {"target": {"manifest": "m.yaml"}, "experiments": [exp]})
+    with pytest.raises((ValueError, ValidationError), match="weight > 0"):
+        load_config(cfg)
+
+
+def test_weight_is_on_the_litmus_scale(tmp_path: Path) -> None:
+    exp = _mesh()
+    exp["weight"] = 11
+    cfg = _write(tmp_path, {"target": {"manifest": "m.yaml"}, "experiments": [exp]})
+    with pytest.raises(ValidationError):
+        load_config(cfg)
+
+
 def test_example_nginx_config_loads() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     example = repo_root / "examples" / "nginx" / "chaos.yaml"

@@ -42,7 +42,7 @@ class ClusterSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    image: str = Field("rancher/k3s:v1.30.4-k3s1")
+    image: str = Field("rancher/k3s:v1.36.8-k3s1")
     wait_timeout_s: int = Field(180, ge=30, le=900)
     port_mappings: list[str] = Field(default_factory=list)
 
@@ -134,6 +134,9 @@ class ObservabilitySpec(BaseModel):
 class ExperimentSpec(BaseModel):
     """A single chaos experiment.
 
+    `template` => a fault from the catalog (`chaos-ci-runner catalog`).
+        `selector` picks the pods by label and `args` tunes the fault. The
+        runner renders the Chaos Mesh `kind` and `spec`.
     `engine="chaos-mesh"` => `spec` is the `spec` of a Chaos Mesh CRD
         (e.g., PodChaos, NetworkChaos). The runner wraps it with the right
         apiVersion/kind based on `kind`.
@@ -145,8 +148,29 @@ class ExperimentSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    engine: Literal["chaos-mesh", "litmus"]
+    engine: Literal["chaos-mesh", "litmus"] = "chaos-mesh"
+    template: str | None = Field(
+        default=None,
+        description="Fault catalog entry, e.g. pod-kill or http-error. Excludes `spec`.",
+    )
+    selector: dict[str, str] | None = Field(
+        default=None,
+        description="Pod labels the template targets in target.namespace, e.g. {app: api}.",
+    )
+    args: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Template arguments; see `chaos-ci-runner catalog`.",
+    )
     duration_s: int = Field(30, ge=1, le=900)
+    weight: int = Field(
+        10,
+        ge=0,
+        le=10,
+        description=(
+            "Importance of this experiment in the resilience score, 0-10 (LitmusChaos / "
+            "Harness scale). 0 runs the experiment without scoring it."
+        ),
+    )
 
     kind: str | None = Field(
         default=None,
@@ -175,10 +199,48 @@ class ExperimentSpec(BaseModel):
     def _normalize_kind(cls, v: str | None) -> str | None:
         return v if v else None
 
+    def expand_template(self, namespace: str) -> None:
+        """Replace `template` + `selector` + `args` with the Chaos Mesh kind and spec."""
+        if self.template is None:
+            if self.selector or self.args:
+                raise ValueError(
+                    f"experiment '{self.name}': `selector` and `args` need a `template`"
+                )
+            return
+        if self.engine != "chaos-mesh":
+            raise ValueError(f"experiment '{self.name}': templates run on the chaos-mesh engine")
+        from chaos_ci_runner.catalog import render
+
+        try:
+            kind, spec = render(
+                self.template,
+                selector=self.selector or {},
+                namespace=namespace,
+                args=self.args,
+            )
+        except ValueError as e:
+            raise ValueError(f"experiment '{self.name}': {e}") from None
+        # A normalized config printed by `validate` carries both; that is fine.
+        if (self.kind or self.spec) and (self.kind, self.spec) != (kind, spec):
+            raise ValueError(
+                f"experiment '{self.name}': use either `template` or `kind`/`spec`, not both"
+            )
+        self.kind, self.spec = kind, spec
+
     def validate_engine_fields(self) -> None:
         """Cross-field invariants per engine."""
         if self.engine == "chaos-mesh" and not self.spec:
-            raise ValueError(f"experiment '{self.name}': chaos-mesh engine requires `spec`")
+            raise ValueError(
+                f"experiment '{self.name}': chaos-mesh engine requires `template` or `spec`"
+            )
+        if self.engine == "chaos-mesh" and self.kind:
+            from chaos_ci_runner.catalog import CHAOS_MESH_KINDS
+
+            if self.kind not in CHAOS_MESH_KINDS:
+                raise ValueError(
+                    f"experiment '{self.name}': kind {self.kind!r} is not a Chaos Mesh kind; "
+                    f"expected one of {', '.join(sorted(CHAOS_MESH_KINDS))}"
+                )
         if self.engine == "litmus":
             if not self.experiment:
                 raise ValueError(f"experiment '{self.name}': litmus engine requires `experiment`")
@@ -209,6 +271,28 @@ class GateSpec(BaseModel):
             "Skip experiments that have not started once a during-window probe "
             "has already breached its SLO."
         ),
+    )
+    require_baseline_steady_state: bool = Field(
+        default=True,
+        description=(
+            "Do not inject faults when the baseline window already breaches an SLO. "
+            "Every experiment is recorded as skipped and the gate fails."
+        ),
+    )
+    recovery_timeout_s: int = Field(
+        default=30,
+        ge=0,
+        le=600,
+        description=(
+            "After each experiment, wait up to this long for every probe to be healthy "
+            "again before the next experiment starts."
+        ),
+    )
+    min_resilience_score: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=100.0,
+        description="Fail the gate when the resilience score is below this value.",
     )
     tier: Literal["critical", "standard", "best-effort"] = "standard"
     max_score_drop: float | None = Field(
@@ -242,6 +326,7 @@ class ChaosConfig(BaseModel):
                 "experiment names must be unique; duplicate names overwrite one Kubernetes object"
             )
         for exp in self.experiments:
+            exp.expand_template(self.target.namespace)
             exp.validate_engine_fields()
         if self.steady_state.prometheus_probes and not self.observability.prometheus:
             raise ValueError(
@@ -267,6 +352,8 @@ class ChaosConfig(BaseModel):
             )
         for exp in self.experiments:
             _require_dns1123(exp.name, "experiment name")
+        if not any(exp.weight > 0 for exp in self.experiments):
+            raise ValueError("at least one experiment needs weight > 0 to compute a score")
 
 
 def _require_dns1123(value: str, what: str) -> None:
@@ -277,14 +364,16 @@ def _require_dns1123(value: str, what: str) -> None:
         )
 
 
-def namespace_mismatches(manifest_text: str, expected: str) -> list[str]:
+def namespace_mismatches(manifest: str | list[dict[str, Any]], expected: str) -> list[str]:
     """Names of resources whose namespace disagrees with target.namespace.
 
-    Cluster-scoped objects are ignored. A resource with no namespace is left
-    alone, because kubectl apply then uses the current context namespace.
+    `manifest` is YAML text or already-parsed objects. Cluster-scoped
+    objects are ignored. A resource with no namespace is left alone,
+    because kubectl apply then uses the current context namespace.
     """
     mismatches: list[str] = []
-    for doc in yaml.safe_load_all(manifest_text):
+    docs = yaml.safe_load_all(manifest) if isinstance(manifest, str) else manifest
+    for doc in docs:
         if not isinstance(doc, dict):
             continue
         kind = str(doc.get("kind") or "object")
@@ -302,7 +391,7 @@ def namespace_mismatches(manifest_text: str, expected: str) -> list[str]:
 
 
 def resolve_manifest(config_path: str | Path, manifest: str) -> Path:
-    """Locate the workload manifest.
+    """Locate the workload manifest: a file, a directory, or a kustomization.
 
     Absolute paths are used as given. Relative paths are tried next to the
     chaos.yaml file first, then against the current working directory. The
@@ -313,10 +402,10 @@ def resolve_manifest(config_path: str | Path, manifest: str) -> Path:
     if path.is_absolute():
         return path
     beside_config = (Path(config_path).parent / path).resolve()
-    if beside_config.is_file():
+    if beside_config.exists():
         return beside_config
     from_cwd = (Path.cwd() / path).resolve()
-    if from_cwd.is_file():
+    if from_cwd.exists():
         return from_cwd
     return beside_config
 
