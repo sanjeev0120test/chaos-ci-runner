@@ -8,9 +8,10 @@ two questions before any cluster exists:
    that would expose it in a run.
 2. Which experiments are worth running? Every Deployment and StatefulSet
    gets a pod-kill. Every service another workload calls (found from
-   `http://<service>` references in container env) gets http-error and
-   http-delay. The entry service reachable on a NodePort gets cpu-stress
-   and a steady-state probe.
+   `http://<service>` references in container env) gets a delay on the
+   traffic it sends back to each caller, and an outage of all its pods.
+   The entry service reachable on a NodePort gets cpu-stress and a
+   steady-state probe.
 
 The checks follow the production-readiness rules that kube-score and
 Polaris popularized, restricted to the ones a chaos run can prove.
@@ -472,21 +473,30 @@ def starter_config(result: Discovery, *, manifest: str, namespace: str) -> dict[
                 "duration_s": 15,
             }
         )
-    seen: set[str] = set()
+    by_ref = {w.ref: w for w in result.workloads}
+    down: set[str] = set()
     for dep in result.dependencies:
-        if dep.target is None or dep.port is None or dep.service in seen:
+        caller = by_ref.get(dep.caller)
+        if dep.target is None or not dep.target.selector or caller is None:
             continue
-        seen.add(dep.service)
-        for template, args in (
-            ("http-error", {"port": dep.port, "code": 503}),
-            ("http-delay", {"port": dep.port, "delay": "1s"}),
-        ):
+        if caller.selector:
             experiments.append(
                 {
-                    "name": _dns_label(f"{dep.service}-{template}"),
-                    "template": template,
+                    "name": _dns_label(f"{dep.service}-slow-for-{caller.name}"),
+                    "template": "network-delay",
                     "selector": dict(dep.target.selector),
-                    "args": args,
+                    "args": {"latency": "1s", "to": dict(caller.selector)},
+                    "duration_s": 15,
+                }
+            )
+        if dep.service not in down:
+            down.add(dep.service)
+            experiments.append(
+                {
+                    "name": _dns_label(f"{dep.service}-outage"),
+                    "template": "pod-failure",
+                    "selector": dict(dep.target.selector),
+                    "args": {"mode": "all"},
                     "duration_s": 15,
                 }
             )

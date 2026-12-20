@@ -128,14 +128,16 @@ def test_starter_config_targets_the_dependency_and_the_entry_service() -> None:
     assert names == [
         "api-pod-kill",
         "inventory-pod-kill",
-        "inventory-http-error",
-        "inventory-http-delay",
+        "inventory-slow-for-api",
+        "inventory-outage",
         "api-cpu-stress",
     ]
-    http_error = cfg.experiments[2]
-    assert http_error.kind == "HTTPChaos"
-    assert http_error.spec["port"] == 8080
-    assert http_error.spec["selector"]["labelSelectors"] == {"app": "inventory"}
+    slow, outage = cfg.experiments[2], cfg.experiments[3]
+    assert slow.kind == "NetworkChaos"
+    assert slow.spec["selector"]["labelSelectors"] == {"app": "inventory"}
+    assert slow.spec["target"]["selector"]["labelSelectors"] == {"app": "api"}
+    assert outage.spec["action"] == "pod-failure"
+    assert outage.spec["mode"] == "all"
     assert cfg.steady_state.http_probes[0].url == "http://localhost:30081/"
     assert cfg.cluster.port_mappings == ["30081:30081@server:0"]
 
