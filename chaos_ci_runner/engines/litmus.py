@@ -1,16 +1,22 @@
-"""LitmusChaos engine adapter: experiments-as-Jobs (no full operator).
+"""LitmusChaos engine adapter.
 
-For v1 we deliberately avoid installing the entire Litmus operator/portal.
-Instead, we run individual `litmuschaos/go-runner` experiments as a single
-Kubernetes Job, parameterized by env vars exactly the way the operator
-would set them up. This is the smallest viable use of Litmus in CI and
-it covers most pod-level experiments in the ChaosHub catalog.
+Installs the Litmus chaos operator (`litmus-core` chart) and the ChaosHub
+Kubernetes experiments (`kubernetes-chaos` chart), the same pieces
+ChaosCenter installs on an execution plane, without the portal. Each
+experiment is one ChaosEngine; the operator starts a runner, the runner
+starts the experiment Job, and the experiment writes a ChaosResult.
+
+A fault counts as injected only after the experiment emits its
+`ChaosInject` event, and succeeds only with a `Pass` verdict and every
+target reverted.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+from datetime import datetime
 from typing import Any
 
 from chaos_ci_runner.cluster import Cluster
@@ -18,15 +24,54 @@ from chaos_ci_runner.config import ExperimentSpec
 from chaos_ci_runner.engines.base import (
     ExperimentResult,
     kubectl_apply,
-    kubectl_delete,
     kubectl_get_json,
 )
+from chaos_ci_runner.shell import require, run
 
 log = logging.getLogger("chaos_ci_runner")
 
 LITMUS_NAMESPACE = "litmus"
-LITMUS_RUNNER_IMAGE = "litmuschaos/go-runner:3.10.0"
-LITMUS_SA = "litmus-experiment-sa"
+LITMUS_VERSION = "3.33.0"
+LITMUS_CHARTS = "https://github.com/litmuschaos/litmus-helm/releases/download"
+OPERATOR_CHART = f"{LITMUS_CHARTS}/litmus-core-3.31.1/litmus-core-3.31.1.tgz"
+EXPERIMENTS_CHART = f"{LITMUS_CHARTS}/kubernetes-chaos-3.33.0/kubernetes-chaos-3.33.0.tgz"
+# Created by the kubernetes-chaos chart, bound to a ClusterRole that covers
+# every experiment in it.
+LITMUS_SA = "k8s-chaos-admin"
+API_VERSION = "litmuschaos.io/v1alpha1"
+
+# Images come straight from Docker Hub rather than the charts' analytics
+# proxy, and are not re-pulled for every experiment.
+OPERATOR_VALUES = {
+    "operator.image.repository": "docker.io/litmuschaos/chaos-operator",
+    "operator.image.tag": LITMUS_VERSION,
+    "operator.image.pullPolicy": "IfNotPresent",
+    "runner.image.repository": "docker.io/litmuschaos/chaos-runner",
+    "runner.image.tag": LITMUS_VERSION,
+    "policies.monitoring.disabled": "true",
+}
+EXPERIMENT_VALUES = {
+    "image.litmusGO.repository": "docker.io/litmuschaos/go-runner",
+    "image.litmusGO.tag": LITMUS_VERSION,
+    "image.litmusGO.pullPolicy": "IfNotPresent",
+    "image.litmusLIBImage.repository": "docker.io/litmuschaos/go-runner",
+    "image.litmusLIBImage.tag": LITMUS_VERSION,
+    "environment.runtime": "containerd",
+    "environment.socketPath": "/run/k3s/containerd/containerd.sock",
+}
+
+POLL_INTERVAL_S = 2.0
+# Runner and experiment pods start, and pull their images on first use,
+# before the fault is injected.
+STARTUP_BUDGET_S = 180
+ABORT_TIMEOUT_S = 60
+DONE_PHASES = {
+    "Completed",
+    "Error",
+    "Stopped",
+    "Completed_With_Error",
+    "Completed_With_Probe_Failure",
+}
 
 
 def _split_label(label: str) -> tuple[str, str]:
@@ -36,289 +81,283 @@ def _split_label(label: str) -> tuple[str, str]:
     return k.strip(), v.strip()
 
 
-def litmus_job_manifest(
-    exp: ExperimentSpec,
-    *,
-    job_name: str,
-    image: str = LITMUS_RUNNER_IMAGE,
-) -> dict[str, Any]:
-    """Kubernetes Job a Litmus experiment run would apply."""
+def litmus_helm_args(release: str, chart: str, values: dict[str, str]) -> list[str]:
+    args = ["helm", "upgrade", "--install", release, chart, "--namespace", LITMUS_NAMESPACE]
+    args.append("--create-namespace")
+    for key, value in values.items():
+        args.extend(["--set", f"{key}={value}"])
+    return args
+
+
+def litmus_engine_manifest(exp: ExperimentSpec, *, namespace: str) -> dict[str, Any]:
+    """ChaosEngine a run applies for this experiment.
+
+    `params` become the experiment's env; `APP_NAMESPACE` and `APP_KIND`
+    move to `appinfo`. The operator's default health checks are off: the
+    runner's own probes measure the application. Finished runner and
+    experiment pods are kept so diagnostics of a failed run include their
+    logs; the cluster is deleted afterwards.
+    """
     if not exp.experiment:
         raise ValueError(f"experiment '{exp.name}': litmus engine requires `experiment`")
     if not exp.app_label:
         raise ValueError(
             f"experiment '{exp.name}': litmus engine requires `app_label` (e.g. 'app=nginx')"
         )
-    label_key, label_value = _split_label(exp.app_label)
-    target_namespace = exp.params.get("APP_NAMESPACE", "default")
-    params = {
+    _split_label(exp.app_label)
+    params = dict(exp.params)
+    app_namespace = params.pop("APP_NAMESPACE", namespace)
+    app_kind = params.pop("APP_KIND", "deployment")
+    env = {
         "TOTAL_CHAOS_DURATION": str(exp.duration_s),
         "CHAOS_INTERVAL": str(max(1, exp.duration_s // 2)),
-        "RAMP_TIME": "0",
         "FORCE": "false",
-        "APP_NAMESPACE": target_namespace,
-        "APP_LABEL": exp.app_label,
-        "APP_KIND": "deployment",
-        "TARGET_CONTAINER": "",
-        "PODS_AFFECTED_PERC": "100",
-        "CHAOS_NAMESPACE": LITMUS_NAMESPACE,
-        "INSTANCE_ID": exp.name,
+        **params,
     }
-    params.update(exp.params)
-    return _experiment_job(
-        name=job_name,
-        namespace=LITMUS_NAMESPACE,
-        sa=LITMUS_SA,
-        image=image,
-        experiment=exp.experiment,
-        params=params,
-        label_key=label_key,
-        label_value=label_value,
-    )
+    return {
+        "apiVersion": API_VERSION,
+        "kind": "ChaosEngine",
+        "metadata": {"name": exp.name, "namespace": LITMUS_NAMESPACE},
+        "spec": {
+            "engineState": "active",
+            "appinfo": {"appns": app_namespace, "applabel": exp.app_label, "appkind": app_kind},
+            "chaosServiceAccount": LITMUS_SA,
+            "jobCleanUpPolicy": "retain",
+            "defaultHealthCheck": False,
+            "experiments": [
+                {
+                    "name": exp.experiment,
+                    "spec": {
+                        "components": {"env": [{"name": k, "value": v} for k, v in env.items()]}
+                    },
+                }
+            ],
+        },
+    }
+
+
+def litmus_outcome(result: dict[str, Any], *, injected: bool) -> tuple[str, str]:
+    """(status, message) for a finished ChaosResult."""
+    status = result.get("status") or {}
+    experiment = status.get("experimentStatus") or {}
+    phase = experiment.get("phase", "")
+    verdict = experiment.get("verdict", "")
+    targets = (status.get("history") or {}).get("targets") or []
+    stuck = [str(t.get("name", "?")) for t in targets if t.get("chaosStatus") == "injected"]
+    if stuck:
+        return "failed", f"litmus did not revert the fault on {', '.join(stuck)}"
+    if verdict != "Pass":
+        error = experiment.get("errorOutput") or {}
+        detail = error.get("reason") or experiment.get("failStep") or ""
+        message = f"litmus verdict {verdict or 'missing'} (phase {phase or 'missing'})"
+        return "failed", f"{message}: {detail}" if detail else message
+    if not injected:
+        return "failed", "litmus reported Pass without a ChaosInject event; nothing was injected"
+    return "succeeded", ""
+
+
+def first_inject_time(events: dict[str, Any]) -> float | None:
+    """Earliest ChaosInject event time, in epoch seconds.
+
+    Kubernetes stores these timestamps to the second, rounded down, so the
+    result is at most a second before the fault.
+    """
+    times = []
+    for event in events.get("items") or []:
+        stamp = event.get("eventTime") or event.get("firstTimestamp") or event.get("lastTimestamp")
+        if stamp:
+            times.append(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp())
+    return min(times) if times else None
 
 
 class LitmusEngine:
     name = "litmus"
 
-    def __init__(self, *, runner_image: str = LITMUS_RUNNER_IMAGE) -> None:
-        self.runner_image = runner_image
+    def __init__(self, *, namespace: str = "default") -> None:
+        self.namespace = namespace
         self._installed = False
 
     def install(self, cluster: Cluster) -> None:
         if self._installed:
             return
-        log.info("preparing litmus namespace and RBAC in cluster")
-        kubectl_apply(cluster, _namespace_manifest(LITMUS_NAMESPACE))
-        kubectl_apply(cluster, _rbac_manifests(LITMUS_NAMESPACE, LITMUS_SA))
+        require("helm")
+        log.info("installing litmus %s operator and experiments via helm", LITMUS_VERSION)
+        run(
+            litmus_helm_args("litmus", OPERATOR_CHART, OPERATOR_VALUES),
+            env=cluster.env,
+            timeout=300,
+        )
+        run(
+            litmus_helm_args("k8s", EXPERIMENTS_CHART, EXPERIMENT_VALUES),
+            env=cluster.env,
+            timeout=300,
+        )
+        run(
+            [
+                "kubectl",
+                "wait",
+                "--for=condition=Available",
+                "--all",
+                "deployment",
+                "-n",
+                LITMUS_NAMESPACE,
+                "--timeout=180s",
+            ],
+            env=cluster.env,
+            timeout=210,
+        )
         self._installed = True
 
     def run_experiment(self, cluster: Cluster, exp: ExperimentSpec) -> ExperimentResult:
-        job_name = f"ccr-litmus-{exp.name.replace('_', '-')}-{int(time.time())}"
-        manifest = litmus_job_manifest(exp, job_name=job_name, image=self.runner_image)
+        """Apply the ChaosEngine and follow it to a ChaosResult verdict.
 
-        started = time.time()
+        The returned result starts at the ChaosInject event: the runner and
+        experiment pods take several seconds to start, and probe samples
+        from that time say nothing about the fault.
+        """
+        manifest = litmus_engine_manifest(exp, namespace=self.namespace)
+        engine_name = manifest["metadata"]["name"]
+        result_name = f"{engine_name}-{exp.experiment}"
+        run(
+            [
+                "kubectl",
+                "delete",
+                "chaosresult",
+                result_name,
+                "-n",
+                LITMUS_NAMESPACE,
+                "--ignore-not-found=true",
+            ],
+            env=cluster.env,
+            check=False,
+            timeout=30,
+        )
+
+        applied_at = time.time()
         log.info(
-            "[litmus] running experiment '%s' (%s) for %ss",
+            "[litmus] applying ChaosEngine %s (%s) for %ss",
+            engine_name,
             exp.experiment,
-            job_name,
             exp.duration_s,
         )
         kubectl_apply(cluster, manifest)
 
-        budget_s = exp.duration_s + 180
-        status = "unknown"
-        message = ""
-        last_obj: dict[str, Any] = {}
-        deadline = started + budget_s
+        budget_s = STARTUP_BUDGET_S + exp.duration_s
+        deadline = applied_at + budget_s
+        injected_at: float | None = None
+        result: dict[str, Any] = {}
+        status, message = "timeout", f"litmus experiment did not finish within {budget_s}s"
         last_log_time = 0.0
         try:
             while time.time() < deadline:
-                last_obj = kubectl_get_json(cluster, "job", job_name, namespace=LITMUS_NAMESPACE)
-                st = last_obj.get("status", {}) if last_obj else {}
-                active = st.get("active", 0)
-                succeeded = st.get("succeeded", 0)
-                failed = st.get("failed", 0)
+                if injected_at is None:
+                    injected_at = first_inject_time(self._inject_events(cluster, engine_name))
+                    if injected_at is not None:
+                        log.info("[litmus] %s injected", engine_name)
+                result = kubectl_get_json(
+                    cluster, "chaosresult", result_name, namespace=LITMUS_NAMESPACE
+                )
+                engine = kubectl_get_json(
+                    cluster, "chaosengine", engine_name, namespace=LITMUS_NAMESPACE
+                )
+                phase = ((result.get("status") or {}).get("experimentStatus") or {}).get(
+                    "phase", ""
+                )
+                engine_status = (engine.get("status") or {}).get("engineStatus", "")
                 if time.time() - last_log_time > 10:
                     log.info(
-                        "[litmus] %s active=%s succeeded=%s failed=%s",
-                        job_name,
-                        active,
-                        succeeded,
-                        failed,
+                        "[litmus] %s engine=%s result=%s",
+                        engine_name,
+                        engine_status or "<none>",
+                        phase or "<none>",
                     )
                     last_log_time = time.time()
-                if succeeded:
-                    status = "succeeded"
+                if phase in DONE_PHASES and engine_status in ("completed", "stopped"):
+                    if injected_at is None:
+                        injected_at = first_inject_time(self._inject_events(cluster, engine_name))
+                    status, message = litmus_outcome(result, injected=injected_at is not None)
                     break
-                if failed:
-                    status = "failed"
-                    message = _explain_litmus_failure(cluster, job_name)
-                    log.warning("[litmus] job %s failed: %s", job_name, message)
-                    break
-                time.sleep(2)
-            else:
-                status = "timeout"
-                message = f"litmus job did not finish within {budget_s}s"
-                log.warning("[litmus] %s", message)
+                time.sleep(POLL_INTERVAL_S)
         finally:
-            kubectl_delete(cluster, "job", job_name, namespace=LITMUS_NAMESPACE)
-        finished = time.time()
+            leftover = self._remove(cluster, engine_name, stop=status == "timeout")
+        if leftover:
+            message = f"{message}; {leftover}" if message else leftover
+            if status == "succeeded":
+                status = "failed"
+        if status != "succeeded":
+            log.warning("[litmus] %s: %s", engine_name, message)
+        started = applied_at if injected_at is None else max(applied_at, injected_at)
         return ExperimentResult(
             name=exp.name,
             engine=self.name,
             started_at=started,
-            finished_at=finished,
+            finished_at=time.time(),
             status=status,
             message=message,
-            raw=last_obj,
+            raw=result,
+            injected_at=injected_at,
         )
 
-    def cleanup(self, cluster: Cluster) -> None:
-        self._installed = False
-
-
-def _explain_litmus_failure(cluster: Cluster, job_name: str) -> str:
-    """Best-effort: include the last 50 lines of the experiment pod's logs."""
-    from chaos_ci_runner.shell import run as _run
-
-    try:
-        pods = _run(
+    def _inject_events(self, cluster: Cluster, engine_name: str) -> dict[str, Any]:
+        res = run(
             [
                 "kubectl",
                 "get",
-                "pods",
+                "events",
                 "-n",
                 LITMUS_NAMESPACE,
-                "-l",
-                f"job-name={job_name}",
+                "--field-selector",
+                f"involvedObject.kind=ChaosEngine,involvedObject.name={engine_name},reason=ChaosInject",
                 "-o",
-                "name",
+                "json",
             ],
             env=cluster.env,
             check=False,
             timeout=15,
         )
-        names = [n.strip() for n in pods.stdout.splitlines() if n.strip()]
-        if not names:
-            return "litmus job reported failure (no pod found for logs)"
-        logs = _run(
-            ["kubectl", "logs", names[0], "-n", LITMUS_NAMESPACE, "--tail=50"],
+        if res.returncode != 0:
+            return {}
+        try:
+            return json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return {}
+
+    def _remove(self, cluster: Cluster, engine_name: str, *, stop: bool) -> str:
+        """Delete the ChaosEngine; a run still in progress is stopped first.
+
+        Stopping lets the experiment revert what it injected. Returns a
+        warning when the engine is still there afterwards.
+        """
+        target = ["chaosengine", engine_name, "-n", LITMUS_NAMESPACE]
+        if stop:
+            run(
+                [
+                    "kubectl",
+                    "patch",
+                    *target,
+                    "--type=merge",
+                    "-p",
+                    '{"spec":{"engineState":"stop"}}',
+                ],
+                env=cluster.env,
+                check=False,
+                timeout=30,
+            )
+        run(
+            [
+                "kubectl",
+                "delete",
+                *target,
+                "--ignore-not-found=true",
+                f"--timeout={ABORT_TIMEOUT_S}s",
+            ],
             env=cluster.env,
             check=False,
-            timeout=20,
+            timeout=ABORT_TIMEOUT_S + 15,
         )
-        tail = (logs.stdout or logs.stderr or "").strip().splitlines()[-20:]
-        return "litmus job reported failure; last log lines: " + " | ".join(tail)
-    except Exception as e:  # noqa: BLE001
-        return f"litmus job reported failure ({e})"
+        if kubectl_get_json(cluster, "chaosengine", engine_name, namespace=LITMUS_NAMESPACE):
+            return f"ChaosEngine {engine_name} was not removed within {ABORT_TIMEOUT_S}s"
+        return ""
 
-
-def _namespace_manifest(name: str) -> dict[str, Any]:
-    return {
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": {"name": name},
-    }
-
-
-def _rbac_manifests(namespace: str, sa: str) -> list[dict[str, Any]]:
-    """Minimal cluster-wide RBAC for Litmus pod-level experiments.
-
-    Production deployments should narrow this; for ephemeral CI clusters
-    that are destroyed minutes later, this is acceptable.
-    """
-    role_name = f"{sa}-role"
-    binding_name = f"{sa}-binding"
-    return [
-        {
-            "apiVersion": "v1",
-            "kind": "ServiceAccount",
-            "metadata": {"name": sa, "namespace": namespace},
-        },
-        {
-            "apiVersion": "rbac.authorization.k8s.io/v1",
-            "kind": "ClusterRole",
-            "metadata": {"name": role_name},
-            "rules": [
-                {
-                    "apiGroups": [""],
-                    "resources": [
-                        "pods",
-                        "pods/log",
-                        "events",
-                        "services",
-                        "configmaps",
-                        "secrets",
-                    ],
-                    "verbs": [
-                        "create",
-                        "list",
-                        "get",
-                        "patch",
-                        "update",
-                        "delete",
-                        "deletecollection",
-                    ],
-                },
-                {
-                    "apiGroups": [""],
-                    "resources": ["pods/exec"],
-                    "verbs": ["create"],
-                },
-                {
-                    "apiGroups": ["apps"],
-                    "resources": ["deployments", "statefulsets", "daemonsets", "replicasets"],
-                    "verbs": ["list", "get", "patch", "update"],
-                },
-                {
-                    "apiGroups": ["batch"],
-                    "resources": ["jobs"],
-                    "verbs": ["create", "list", "get", "delete", "deletecollection"],
-                },
-                {
-                    "apiGroups": ["litmuschaos.io"],
-                    "resources": ["chaosengines", "chaosexperiments", "chaosresults"],
-                    "verbs": ["create", "list", "get", "patch", "update", "delete"],
-                },
-            ],
-        },
-        {
-            "apiVersion": "rbac.authorization.k8s.io/v1",
-            "kind": "ClusterRoleBinding",
-            "metadata": {"name": binding_name},
-            "roleRef": {
-                "apiGroup": "rbac.authorization.k8s.io",
-                "kind": "ClusterRole",
-                "name": role_name,
-            },
-            "subjects": [
-                {"kind": "ServiceAccount", "name": sa, "namespace": namespace},
-            ],
-        },
-    ]
-
-
-def _experiment_job(
-    *,
-    name: str,
-    namespace: str,
-    sa: str,
-    image: str,
-    experiment: str,
-    params: dict[str, str],
-    label_key: str,
-    label_value: str,
-) -> dict[str, Any]:
-    env = [{"name": k, "value": v} for k, v in params.items()]
-    env.extend(
-        [
-            {"name": "EXPERIMENT_NAME", "value": experiment},
-            {"name": "APP_LABEL_KEY", "value": label_key},
-            {"name": "APP_LABEL_VALUE", "value": label_value},
-        ]
-    )
-    return {
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "metadata": {"name": name, "namespace": namespace},
-        "spec": {
-            "backoffLimit": 0,
-            "template": {
-                "metadata": {"labels": {"app": "ccr-litmus", "experiment": experiment}},
-                "spec": {
-                    "serviceAccountName": sa,
-                    "restartPolicy": "Never",
-                    "containers": [
-                        {
-                            "name": "experiment",
-                            "image": image,
-                            "imagePullPolicy": "IfNotPresent",
-                            "args": ["-name", experiment],
-                            "command": ["/experiments"],
-                            "env": env,
-                        }
-                    ],
-                },
-            },
-        },
-    }
+    def cleanup(self, cluster: Cluster) -> None:
+        self._installed = False

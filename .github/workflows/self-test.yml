@@ -10,8 +10,11 @@ name: self-test
 #   shop-fragile  the same faults against the same service without its
 #                 resilience patterns; the gate must fail, with every fault
 #                 injected, or the experiments are not telling the two apart
-#   catalog       every fault template once; each must inject and be removed
+#   catalog       every Chaos Mesh template once; each must inject and be removed
+#   litmus        the hardened shop under LitmusChaos experiments, run by the
+#                 Litmus operator
 #
+# The shop scenarios run on two nodes and end with a node drain.
 # Every scenario also fails if any experiment never injected its fault.
 
 on:
@@ -58,6 +61,9 @@ jobs:
           - scenario: catalog
             config: examples/catalog/chaos.yaml
             expect: inject
+          - scenario: litmus
+            config: examples/shop/chaos.litmus.yaml
+            expect: pass
     env:
       CONFIG: ${{ matrix.config }}
       EXPECT: ${{ matrix.expect }}

@@ -356,7 +356,7 @@ def _check(
                     ref,
                     "no PodDisruptionBudget; a node drain can evict every replica at once",
                     "Add a PodDisruptionBudget with minAvailable: 1 (or maxUnavailable: 1).",
-                    "pod-kill",
+                    "node-drain",
                 )
             )
         spec = workload.pod_spec
@@ -371,7 +371,7 @@ def _check(
                     ref,
                     "replicas are not spread; they can all land on one node or zone",
                     "Add topologySpreadConstraints across kubernetes.io/hostname and zones.",
-                    "",
+                    "node-drain",
                 )
             )
     return found

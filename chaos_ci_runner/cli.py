@@ -43,7 +43,7 @@ from chaos_ci_runner.config import (
     namespace_mismatches,
     resolve_manifest,
 )
-from chaos_ci_runner.engines import ChaosMeshEngine, LitmusEngine
+from chaos_ci_runner.engines import ChaosMeshEngine, KubernetesEngine, LitmusEngine
 from chaos_ci_runner.engines.base import (
     ChaosEngine,
     ExperimentResult,
@@ -51,7 +51,7 @@ from chaos_ci_runner.engines.base import (
     wait_for_deployment_ready,
 )
 from chaos_ci_runner.engines.chaos_mesh import chaos_mesh_manifest
-from chaos_ci_runner.engines.litmus import litmus_job_manifest
+from chaos_ci_runner.engines.litmus import LITMUS_NAMESPACE, litmus_engine_manifest
 from chaos_ci_runner.gate import during_steady_state_lost, evaluate, steady_state_violation
 from chaos_ci_runner.observability import PrometheusInstaller
 from chaos_ci_runner.probes import (
@@ -145,9 +145,12 @@ def plan(
     for exp in cfg.experiments:
         if exp.engine == "chaos-mesh":
             docs.append(chaos_mesh_manifest(exp))
+        elif exp.engine == "litmus":
+            docs.append(litmus_engine_manifest(exp, namespace=cfg.target.namespace))
         else:
-            safe_name = exp.name.replace("_", "-")
-            docs.append(litmus_job_manifest(exp, job_name=f"ccr-litmus-{safe_name}"))
+            docs.append(
+                {"engine": exp.engine, "name": exp.name, "kind": exp.kind, "spec": exp.spec}
+            )
     console.print(f"[green]plan:[/green] {len(docs)} experiment(s), target {manifest_path}")
     typer.echo(yaml.safe_dump_all(docs, sort_keys=False))
 
@@ -343,6 +346,7 @@ def run(
             image=cfg.cluster.image,
             wait_timeout_s=cfg.cluster.wait_timeout_s,
             port_mappings=port_mappings,
+            agents=cfg.cluster.agents,
         )
         engines = _build_engines(cfg)
         _prepare(cluster, cfg, config, engines, prom_installer)
@@ -574,7 +578,9 @@ def _build_engines(cfg: ChaosConfig) -> dict[str, ChaosEngine]:
         dns = any(exp.kind == "DNSChaos" for exp in cfg.experiments)
         engines["chaos-mesh"] = ChaosMeshEngine(dns_server=dns)
     if "litmus" in needed:
-        engines["litmus"] = LitmusEngine()
+        engines["litmus"] = LitmusEngine(namespace=cfg.target.namespace)
+    if "kubernetes" in needed:
+        engines["kubernetes"] = KubernetesEngine(namespace=cfg.target.namespace)
     return engines
 
 
@@ -598,7 +604,7 @@ def _dump_diagnostics(cluster: Cluster, out_dir: Path) -> None:
         ("get-all-namespaces.txt", ["kubectl", "get", "ns"]),
         ("get-pods-all.txt", ["kubectl", "get", "pods", "-A", "-o", "wide"]),
         ("describe-pods-chaos-mesh.txt", ["kubectl", "describe", "pods", "-n", "chaos-mesh"]),
-        ("describe-pods-litmus.txt", ["kubectl", "describe", "pods", "-n", "litmus"]),
+        ("describe-pods-litmus.txt", ["kubectl", "describe", "pods", "-n", LITMUS_NAMESPACE]),
         (
             "logs-chaos-controller.txt",
             [
@@ -637,16 +643,20 @@ def _dump_diagnostics(cluster: Cluster, out_dir: Path) -> None:
             ],
         ),
         ("events.txt", ["kubectl", "get", "events", "-A", "--sort-by=.lastTimestamp"]),
-        ("get-jobs-litmus.txt", ["kubectl", "get", "jobs", "-n", "litmus", "-o", "yaml"]),
         (
-            "logs-litmus-jobs.txt",
+            "get-litmus.txt",
+            ["kubectl", "get", "chaosengines,chaosresults", "-n", LITMUS_NAMESPACE, "-o", "yaml"],
+        ),
+        (
+            "logs-litmus-experiments.txt",
             [
                 "kubectl",
                 "logs",
                 "-n",
-                "litmus",
+                LITMUS_NAMESPACE,
                 "-l",
-                "app=ccr-litmus",
+                "job-name",
+                "--prefix",
                 "--tail=200",
                 "--all-containers=true",
             ],

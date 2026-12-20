@@ -1,7 +1,8 @@
 """Pydantic schema for chaos.yaml.
 
 The schema is intentionally small: a target workload, steady-state probes,
-a list of experiments delegated to engines (chaos-mesh or litmus), and a
+a list of experiments delegated to engines (chaos-mesh, litmus, or the
+Kubernetes API itself for node drains), and a
 gate that decides pass/fail.
 """
 
@@ -45,6 +46,12 @@ class ClusterSpec(BaseModel):
     image: str = Field("rancher/k3s:v1.36.8-k3s1")
     wait_timeout_s: int = Field(180, ge=30, le=900)
     port_mappings: list[str] = Field(default_factory=list)
+    agents: int = Field(
+        0,
+        ge=0,
+        le=3,
+        description="Worker nodes besides the server. node-drain needs at least 1.",
+    )
 
 
 class TargetSpec(BaseModel):
@@ -136,19 +143,19 @@ class ExperimentSpec(BaseModel):
 
     `template` => a fault from the catalog (`chaos-ci-runner catalog`).
         `selector` picks the pods by label and `args` tunes the fault. The
-        runner renders the Chaos Mesh `kind` and `spec`.
+        runner renders the `kind` and `spec`, and the template sets the
+        engine (`node-drain` runs on `kubernetes`, the rest on `chaos-mesh`).
     `engine="chaos-mesh"` => `spec` is the `spec` of a Chaos Mesh CRD
         (e.g., PodChaos, NetworkChaos). The runner wraps it with the right
         apiVersion/kind based on `kind`.
-    `engine="litmus"` => `experiment` is a litmuschaos experiment name
-        (e.g., "pod-network-latency") and `params` are passed as env vars
-        to the experiment Job.
+    `engine="litmus"` => `experiment` is a ChaosHub experiment name
+        (e.g., "pod-delete") run by a ChaosEngine, and `params` are its env.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    engine: Literal["chaos-mesh", "litmus"] = "chaos-mesh"
+    engine: Literal["chaos-mesh", "litmus", "kubernetes"] = "chaos-mesh"
     template: str | None = Field(
         default=None,
         description="Fault catalog entry, e.g. pod-kill or http-error. Excludes `spec`.",
@@ -200,17 +207,23 @@ class ExperimentSpec(BaseModel):
         return v if v else None
 
     def expand_template(self, namespace: str) -> None:
-        """Replace `template` + `selector` + `args` with the Chaos Mesh kind and spec."""
+        """Replace `template` + `selector` + `args` with the engine, kind and spec."""
         if self.template is None:
             if self.selector or self.args:
                 raise ValueError(
                     f"experiment '{self.name}': `selector` and `args` need a `template`"
                 )
             return
-        if self.engine != "chaos-mesh":
-            raise ValueError(f"experiment '{self.name}': templates run on the chaos-mesh engine")
-        from chaos_ci_runner.catalog import render
+        from chaos_ci_runner.catalog import FAULTS, render
 
+        fault = FAULTS.get(self.template)
+        if fault is not None:
+            if "engine" in self.model_fields_set and self.engine != fault.engine:
+                raise ValueError(
+                    f"experiment '{self.name}': template {self.template} runs on the "
+                    f"{fault.engine} engine"
+                )
+            self.engine = fault.engine
         try:
             kind, spec = render(
                 self.template,
@@ -241,6 +254,11 @@ class ExperimentSpec(BaseModel):
                     f"experiment '{self.name}': kind {self.kind!r} is not a Chaos Mesh kind; "
                     f"expected one of {', '.join(sorted(CHAOS_MESH_KINDS))}"
                 )
+        if self.engine == "kubernetes" and not self.template:
+            raise ValueError(
+                f"experiment '{self.name}': the kubernetes engine runs catalog templates only "
+                "(node-drain)"
+            )
         if self.engine == "litmus":
             if not self.experiment:
                 raise ValueError(f"experiment '{self.name}': litmus engine requires `experiment`")
@@ -328,6 +346,11 @@ class ChaosConfig(BaseModel):
         for exp in self.experiments:
             exp.expand_template(self.target.namespace)
             exp.validate_engine_fields()
+            if exp.kind == "NodeDrain" and self.cluster.agents < 1:
+                raise ValueError(
+                    f"experiment '{exp.name}': node-drain needs a second node for the "
+                    "evicted pods; set cluster.agents to 1 or more"
+                )
         if self.steady_state.prometheus_probes and not self.observability.prometheus:
             raise ValueError(
                 "prometheus probes are configured but observability.prometheus is false"

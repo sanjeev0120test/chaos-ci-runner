@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from chaos_ci_runner.catalog import (
     CHAOS_MESH_KINDS,
     FAULTS,
+    LITMUS_EQUIVALENTS,
     catalog_markdown,
     fault_for,
     render,
@@ -26,8 +27,14 @@ REQUIRED = {
 }
 
 
-@pytest.mark.parametrize("template", sorted(FAULTS))
-def test_every_template_renders_a_valid_chaos_mesh_spec(template: str) -> None:
+def test_litmus_equivalents_name_catalog_faults() -> None:
+    assert set(LITMUS_EQUIVALENTS.values()) <= set(FAULTS)
+
+
+@pytest.mark.parametrize(
+    "template", sorted(n for n, f in FAULTS.items() if f.engine == "chaos-mesh")
+)
+def test_every_chaos_mesh_template_renders_a_valid_spec(template: str) -> None:
     kind, spec = render(
         template,
         selector={"app": "api"},
