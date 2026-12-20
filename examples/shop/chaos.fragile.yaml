@@ -1,0 +1,58 @@
+# Same SLOs and experiments as chaos.yaml, against the shop without its
+# resilience patterns (./fragile). Expected result: the gate fails (exit 1)
+# with every fault injected, which shows the experiments tell a resilient
+# service from a fragile one. CI asserts exactly that.
+cluster:
+  port_mappings:
+    - "30081:30081@server:0"
+
+observability:
+  prometheus: false
+
+target:
+  manifest: ./fragile
+  namespace: shop
+  ready_timeout_s: 90
+
+steady_state:
+  hypothesis: >
+    Checkout keeps answering 200 within 500 ms while an inventory pod
+    crashes, an api pod is evicted, and inventory returns errors or
+    stalls. Answers may be marked degraded; they may not fail.
+  http_probes:
+    - name: checkout
+      url: http://localhost:30081/checkout?sku=sku-1
+      success_rate_pct: 99
+      latency_p99_ms: 500
+      timeout_ms: 2000
+      duration_s: 5
+      interval_ms: 200
+
+experiments:
+  - name: inventory-pod-crash
+    template: pod-kill
+    selector: { app: inventory }
+    duration_s: 8
+
+  - name: api-pod-evict
+    template: pod-kill
+    selector: { app: api }
+    args: { grace_period_s: 10 }
+    duration_s: 8
+
+  - name: inventory-http-503
+    template: http-error
+    selector: { app: inventory }
+    args: { port: 8080, path: "/items/*", code: 503 }
+    duration_s: 8
+
+  - name: inventory-slow
+    template: http-delay
+    selector: { app: inventory }
+    args: { port: 8080, path: "/items/*", delay: 2s }
+    duration_s: 8
+
+gate:
+  tier: standard
+  recovery_timeout_s: 20
+  min_resilience_score: 90

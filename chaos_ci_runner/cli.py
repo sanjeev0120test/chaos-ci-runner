@@ -23,6 +23,7 @@ import logging
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated
 
@@ -80,6 +81,7 @@ def _setup_logging(verbose: bool) -> None:
         format="%(asctime)s %(levelname)-5s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+    logging.getLogger("urllib3").setLevel(logging.INFO)
 
 
 @app.command()
@@ -337,17 +339,7 @@ def run(
             port_mappings=port_mappings,
         )
         engines = _build_engines(cfg)
-        for eng in engines.values():
-            eng.install(cluster)
-        if prom_installer is not None:
-            prom_installer.install(cluster)
-
-        _apply_target(cluster, cfg, config)
-        wait_for_deployment_ready(
-            cluster,
-            namespace=cfg.target.namespace,
-            timeout_s=cfg.target.ready_timeout_s,
-        )
+        _prepare(cluster, cfg, config, engines, prom_installer)
 
         prom_url = prom_installer.base_url if prom_installer is not None else ""
         http_specs = cfg.steady_state.http_probes
@@ -512,6 +504,40 @@ def _run_experiments(
     finally:
         windows = [probe.stop() for probe in live]
     return windows, results
+
+
+def _prepare(
+    cluster: Cluster,
+    cfg: ChaosConfig,
+    config_path: Path,
+    engines: dict[str, ChaosEngine],
+    prom_installer: PrometheusInstaller | None,
+) -> None:
+    """Install the engines and Prometheus and roll out the target concurrently.
+
+    They do not depend on each other, and each is mostly waiting on image
+    pulls and rollouts.
+    """
+
+    def install_engines() -> None:
+        for eng in engines.values():
+            eng.install(cluster)
+
+    def deploy_target() -> None:
+        _apply_target(cluster, cfg, config_path)
+        wait_for_deployment_ready(
+            cluster, namespace=cfg.target.namespace, timeout_s=cfg.target.ready_timeout_s
+        )
+
+    tasks = [install_engines, deploy_target]
+    if prom_installer is not None:
+        tasks.append(lambda: prom_installer.install(cluster))
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = [pool.submit(task) for task in tasks]
+    for future in futures:
+        future.result()
+    logging.getLogger("chaos_ci_runner").info("cluster prepared in %.1fs", time.time() - t0)
 
 
 def _build_engines(cfg: ChaosConfig) -> dict[str, ChaosEngine]:
