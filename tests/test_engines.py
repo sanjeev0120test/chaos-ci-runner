@@ -6,8 +6,11 @@ import pytest
 
 from chaos_ci_runner.config import ExperimentSpec
 from chaos_ci_runner.engines.chaos_mesh import (
+    NFT_WRAPPER,
     chaos_mesh_manifest,
     chaos_mesh_terminal_status,
+    daemon_nft_patch,
+    ever_injected,
     injection_errors,
 )
 from chaos_ci_runner.engines.litmus import (
@@ -86,6 +89,68 @@ def test_paused_before_injection_is_a_failure() -> None:
     )
     assert status == "failed"
     assert "paused before injection" in message
+
+
+def _decide(**overrides):
+    args = {
+        "phase": "Run",
+        "conditions": {},
+        "injected": False,
+        "held_s": 0.0,
+        "duration_s": 8,
+        "past_injection_deadline": False,
+    }
+    args.update(overrides)
+    return chaos_mesh_terminal_status(**args)
+
+
+def test_duration_elapsing_without_injection_is_a_failure() -> None:
+    status, message = _decide(phase="Stop")
+    assert status == "failed"
+    assert "stopped before injecting" in message
+    status, _ = _decide(conditions={"AllRecovered": "True"})
+    assert status == "failed"
+
+
+def test_injected_fault_succeeds_when_held_or_stopped() -> None:
+    assert _decide(injected=True, held_s=3) is None
+    assert _decide(injected=True, held_s=8) == ("succeeded", "")
+    assert _decide(injected=True, phase="Stop") == ("succeeded", "")
+    assert _decide(past_injection_deadline=True)[0] == "failed"
+
+
+def test_ever_injected_needs_every_target() -> None:
+    def obj(*counts):
+        records = [{"id": str(i), "injectedCount": c} for i, c in enumerate(counts)]
+        return {"status": {"experiment": {"containerRecords": records}}}
+
+    assert ever_injected(obj(1, 2))
+    assert not ever_injected(obj(1, 0))
+    assert not ever_injected(obj())
+    assert not ever_injected({})
+
+
+def test_daemon_patch_wraps_the_command_once() -> None:
+    command = ["/usr/local/bin/chaos-daemon", "--runtime", "containerd"]
+    ds = {
+        "spec": {
+            "template": {
+                "spec": {
+                    "containers": [
+                        {"name": "sidecar"},
+                        {"name": "chaos-daemon", "command": command},
+                    ]
+                }
+            }
+        }
+    }
+    (op,) = daemon_nft_patch(ds)
+    assert op["path"] == "/spec/template/spec/containers/1/command"
+    assert op["value"] == ["/bin/sh", "-c", NFT_WRAPPER, *command]
+    ds["spec"]["template"]["spec"]["containers"][1]["command"] = op["value"]
+    assert daemon_nft_patch(ds) == []
+    with pytest.raises(ValueError):
+        daemon_nft_patch({"spec": {}})
 
 
 def test_injection_errors_report_the_latest_failure_per_target() -> None:

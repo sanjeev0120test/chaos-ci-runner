@@ -518,7 +518,8 @@ def _build_engines(cfg: ChaosConfig) -> dict[str, ChaosEngine]:
     needed = {exp.engine for exp in cfg.experiments}
     engines: dict[str, ChaosEngine] = {}
     if "chaos-mesh" in needed:
-        engines["chaos-mesh"] = ChaosMeshEngine()
+        dns = any(exp.kind == "DNSChaos" for exp in cfg.experiments)
+        engines["chaos-mesh"] = ChaosMeshEngine(dns_server=dns)
     if "litmus" in needed:
         engines["litmus"] = LitmusEngine()
     return engines
