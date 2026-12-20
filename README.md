@@ -42,7 +42,11 @@ requests. These numbers come from CI
 The fragile report names each broken assertion, the manifest findings
 that explain it (one replica, no preStop hook), and the fixes. CI
 requires the fragile run to fail with every fault injected. Otherwise a
-red result could just mean the tooling broke.
+red result could just mean the tooling broke. The fragile numbers vary
+between runs because they depend on how a restart lines up with the
+probe's samples. Scores of 41.7 and 50.0 have been observed, and every
+run failed all four experiments. The hardened build has scored 100 on
+every run.
 
 ## Contents
 
