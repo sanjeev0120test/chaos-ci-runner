@@ -155,6 +155,39 @@ def test_run_starts_at_the_inject_event_and_succeeds_on_pass(monkeypatch) -> Non
     assert result.started_at == pytest.approx(inject_at)
 
 
+def test_the_fault_ends_at_the_final_result_not_after_cleanup(monkeypatch) -> None:
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(litmus, "kubectl_apply", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        litmus, "run", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="", stderr="")
+    )
+    done = _result("Completed", "Pass", [{"name": "inv-1", "chaosStatus": "targeted"}])
+    monkeypatch.setattr(litmus, "kubectl_get_json", lambda *_a, **_k: done)
+    engine = litmus.LitmusEngine(namespace="shop")
+    monkeypatch.setattr(
+        engine, "_inject_events", lambda *_a: {"items": [{"eventTime": "1970-01-01T00:16:40Z"}]}
+    )
+
+    def slow_remove(*_a: Any, **_k: Any) -> str:
+        clock["now"] += 20
+        return ""
+
+    monkeypatch.setattr(engine, "_remove", slow_remove)
+    monkeypatch.setattr(litmus.time, "time", lambda: clock["now"])
+    result = engine.run_experiment(SimpleNamespace(env={}), _exp())
+    assert result.status == "succeeded"
+    assert result.finished_at == pytest.approx(1_000.0)
+
+
+def test_prepull_pod_uses_the_experiment_image() -> None:
+    pod = litmus.prepull_pod()
+    assert pod["metadata"]["namespace"] == "litmus"
+    container = pod["spec"]["containers"][0]
+    assert container["image"] == f"docker.io/litmuschaos/go-runner:{litmus.LITMUS_VERSION}"
+    assert container["imagePullPolicy"] == "IfNotPresent"
+    assert pod["spec"]["restartPolicy"] == "Never"
+
+
 def test_an_engine_that_cannot_be_removed_fails_the_experiment(monkeypatch) -> None:
     monkeypatch.setattr(litmus, "kubectl_apply", lambda *_a, **_k: None)
     monkeypatch.setattr(

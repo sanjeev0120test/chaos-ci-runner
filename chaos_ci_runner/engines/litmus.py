@@ -89,6 +89,30 @@ def litmus_helm_args(release: str, chart: str, values: dict[str, str]) -> list[s
     return args
 
 
+def prepull_pod() -> dict[str, Any]:
+    """A pod that exits at once, so the experiment image is pulled during setup.
+
+    Every experiment and helper pod runs go-runner; without this the first
+    experiment waits for the pull before it can inject.
+    """
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "ccr-prepull-go-runner", "namespace": LITMUS_NAMESPACE},
+        "spec": {
+            "restartPolicy": "Never",
+            "containers": [
+                {
+                    "name": "pull",
+                    "image": f"docker.io/litmuschaos/go-runner:{LITMUS_VERSION}",
+                    "imagePullPolicy": "IfNotPresent",
+                    "command": ["/bin/bash", "-c", "true"],
+                }
+            ],
+        },
+    }
+
+
 def litmus_engine_manifest(exp: ExperimentSpec, *, namespace: str) -> dict[str, Any]:
     """ChaosEngine a run applies for this experiment.
 
@@ -192,6 +216,7 @@ class LitmusEngine:
             env=cluster.env,
             timeout=300,
         )
+        kubectl_apply(cluster, prepull_pod())
         run(
             [
                 "kubectl",
@@ -245,6 +270,7 @@ class LitmusEngine:
         budget_s = STARTUP_BUDGET_S + exp.duration_s
         deadline = applied_at + budget_s
         injected_at: float | None = None
+        finished_at: float | None = None
         result: dict[str, Any] = {}
         status, message = "timeout", f"litmus experiment did not finish within {budget_s}s"
         last_log_time = 0.0
@@ -257,22 +283,16 @@ class LitmusEngine:
                 result = kubectl_get_json(
                     cluster, "chaosresult", result_name, namespace=LITMUS_NAMESPACE
                 )
-                engine = kubectl_get_json(
-                    cluster, "chaosengine", engine_name, namespace=LITMUS_NAMESPACE
-                )
                 phase = ((result.get("status") or {}).get("experimentStatus") or {}).get(
                     "phase", ""
                 )
-                engine_status = (engine.get("status") or {}).get("engineStatus", "")
                 if time.time() - last_log_time > 10:
-                    log.info(
-                        "[litmus] %s engine=%s result=%s",
-                        engine_name,
-                        engine_status or "<none>",
-                        phase or "<none>",
-                    )
+                    log.info("[litmus] %s result=%s", engine_name, phase or "<none>")
                     last_log_time = time.time()
-                if phase in DONE_PHASES and engine_status in ("completed", "stopped"):
+                # The experiment writes its final ChaosResult after the last
+                # injection is over and reverted; the rest is bookkeeping.
+                if phase in DONE_PHASES:
+                    finished_at = time.time()
                     if injected_at is None:
                         injected_at = first_inject_time(self._inject_events(cluster, engine_name))
                     status, message = litmus_outcome(result, injected=injected_at is not None)
@@ -291,7 +311,7 @@ class LitmusEngine:
             name=exp.name,
             engine=self.name,
             started_at=started,
-            finished_at=time.time(),
+            finished_at=finished_at or time.time(),
             status=status,
             message=message,
             raw=result,

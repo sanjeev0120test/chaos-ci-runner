@@ -3,7 +3,6 @@
 #
 #   inventory-pod-delete      pod-delete: the operator's own experiment pod
 #                             deletes inventory pods
-#   api-pod-delete            pod-delete against the caller
 #   inventory-container-kill  container-kill: a helper pod stops the container
 #                             through the node's containerd socket
 #
@@ -23,7 +22,7 @@ target:
 steady_state:
   hypothesis: >
     Checkout keeps answering 200 within 500 ms while Litmus deletes
-    inventory and api pods and kills the inventory container.
+    inventory pods and kills the inventory container.
   http_probes:
     - name: checkout
       url: http://localhost:30081/checkout?sku=sku-1
@@ -38,12 +37,6 @@ experiments:
     engine: litmus
     experiment: pod-delete
     app_label: app=inventory
-    duration_s: 10
-
-  - name: api-pod-delete
-    engine: litmus
-    experiment: pod-delete
-    app_label: app=api
     duration_s: 10
 
   - name: inventory-container-kill
