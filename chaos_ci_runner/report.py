@@ -252,8 +252,7 @@ def render_markdown(report: RunReport) -> str:
     if report.hypothesis.strip():
         lines.append(f"- hypothesis: {report.hypothesis.strip()}")
     lines.append(
-        f"- experiments: **{g.experiments_succeeded}/{g.experiments_total}** injected "
-        f"({g.pass_rate_pct:.1f}% pass rate)"
+        f"- faults injected and removed: **{g.experiments_succeeded}/{g.experiments_total}**"
     )
     lines.append(f"- probe breaches: **{len(g.breaches)}**")
     lines.append(f"- run duration: {report.duration_s:.1f}s")

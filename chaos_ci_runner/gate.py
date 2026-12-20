@@ -255,7 +255,8 @@ def evaluate(
     if rate < gate.min_pass_rate_pct:
         passed = False
         reasons.append(
-            f"experiment pass rate {rate:.1f}% below required {gate.min_pass_rate_pct:.1f}%"
+            f"only {rate:.1f}% of faults injected and removed cleanly "
+            f"(required {gate.min_pass_rate_pct:.1f}%)"
         )
     if gate.fail_on_probe_breach and breaches:
         passed = False

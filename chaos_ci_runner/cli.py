@@ -684,8 +684,8 @@ def _print_summary(report: RunReport) -> None:
     console.print(f"[{color}]chaos-ci-runner: {verdict}[/{color}]")
     score = f"{report.score.score:.1f}" if report.score else "n/a"
     console.print(
-        f"  experiments: {g.experiments_succeeded}/{g.experiments_total} "
-        f"({g.pass_rate_pct:.1f}% pass)  breaches: {len(g.breaches)}  "
+        f"  faults injected and removed: {g.experiments_succeeded}/{g.experiments_total}  "
+        f"probe breaches: {len(g.breaches)}  "
         f"resilience score: {score}  duration: {report.duration_s:.1f}s"
     )
     for impact in report.impacts:

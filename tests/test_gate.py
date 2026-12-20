@@ -69,7 +69,7 @@ def test_fail_when_experiment_fails() -> None:
     )
     assert out.passed is False
     assert out.pass_rate_pct == 50.0
-    assert any("pass rate" in r for r in out.reasons)
+    assert any("injected and removed cleanly" in r for r in out.reasons)
 
 
 def test_fail_when_probe_breaches_success_rate() -> None:
