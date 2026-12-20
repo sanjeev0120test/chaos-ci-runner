@@ -60,6 +60,7 @@ from chaos_ci_runner.probes import (
     ProbeWindow,
     run_window,
     wait_for_recovery,
+    wait_until_answering,
 )
 from chaos_ci_runner.regression import compare_reports
 from chaos_ci_runner.report import (
@@ -349,6 +350,14 @@ def run(
         prom_url = prom_installer.base_url if prom_installer is not None else ""
         http_specs = cfg.steady_state.http_probes
         prom_specs = cfg.steady_state.prometheus_probes
+
+        waited, answering = wait_until_answering(
+            http_specs, prom_specs, prom_url=prom_url, timeout_s=cfg.target.ready_timeout_s
+        )
+        if answering:
+            log.info("probes answering after %.1fs", waited)
+        else:
+            log.warning("probes still unhealthy after %.1fs; measuring baseline anyway", waited)
 
         log.info("running baseline probes")
         probe_windows: list[ProbeWindow] = run_window(

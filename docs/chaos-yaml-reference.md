@@ -84,7 +84,7 @@ gate:
 |---|---|---|
 | `manifest` | yes | a manifest file, a directory of YAML files, or a kustomization directory (applied with `kubectl apply -k`). Relative paths are resolved next to this file, then from the working directory |
 | `namespace` | no, default `default` | DNS-1123 label. Rollout status runs in this namespace. A namespaced manifest object whose `metadata.namespace` differs is a validate error |
-| `ready_timeout_s` | no, default `60` | timeout for `kubectl rollout status` on each Deployment, StatefulSet, and DaemonSet |
+| `ready_timeout_s` | no, default `60` | timeout for `kubectl rollout status` on each Deployment, StatefulSet, and DaemonSet, and then for every probe to start answering before the baseline |
 
 ### `steady_state`
 

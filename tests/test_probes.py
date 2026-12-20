@@ -174,6 +174,43 @@ def test_run_window_runs_probes_concurrently(monkeypatch) -> None:
     assert elapsed < 2.0
 
 
+def test_warm_up_waits_until_the_probe_answers(monkeypatch) -> None:
+    import time as _time
+
+    from chaos_ci_runner.config import HttpProbeSpec
+    from chaos_ci_runner.probes import wait_until_answering
+
+    calls = {"n": 0}
+
+    def first_two_time_out(url: str, *, timeout_s: float) -> ProbeSample:
+        calls["n"] += 1
+        ok = calls["n"] > 2
+        return ProbeSample(ok=ok, latency_ms=1, status=200 if ok else 0, t=_time.time())
+
+    monkeypatch.setattr("chaos_ci_runner.probes.http_sample", first_two_time_out)
+    spec = HttpProbeSpec(name="api", url="http://x/", interval_ms=10)
+    waited, answering = wait_until_answering([spec], [], prom_url="", timeout_s=5)
+    assert answering
+    assert calls["n"] >= 5  # two failures, then the three-sample healthy streak
+    assert waited < 2
+
+
+def test_warm_up_gives_up_at_the_timeout(monkeypatch) -> None:
+    import time as _time
+
+    from chaos_ci_runner.config import HttpProbeSpec
+    from chaos_ci_runner.probes import wait_until_answering
+
+    monkeypatch.setattr(
+        "chaos_ci_runner.probes.http_sample",
+        lambda url, *, timeout_s: ProbeSample(ok=False, latency_ms=1, status=0, t=_time.time()),
+    )
+    spec = HttpProbeSpec(name="api", url="http://x/", interval_ms=10)
+    waited, answering = wait_until_answering([spec], [], prom_url="", timeout_s=0.3)
+    assert not answering
+    assert 0.3 <= waited < 2
+
+
 def test_snapshot_does_not_change_when_a_late_sample_arrives() -> None:
     window = ProbeWindow(probe="api", window="during", kind="http")
     window.record_sample(ProbeSample(ok=True, latency_ms=20, status=200))

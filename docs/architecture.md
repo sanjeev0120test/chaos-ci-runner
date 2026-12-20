@@ -35,7 +35,8 @@ flowchart TD
     A["load chaos.yaml<br/>(templates rendered)"] --> S["static scan of the manifests"]
     S --> C["k3d cluster create"]
     C --> P["in parallel: install Chaos Mesh,<br/>apply + roll out the target,<br/>install Prometheus (optional)"]
-    P --> B["baseline window"]
+    P --> U["warm-up: sample until every probe answers<br/>(samples discarded)"]
+    U --> B["baseline window"]
     B -->|baseline breaches an SLO| K["all experiments skipped"]
     B --> D["start during-window probes (threads)"]
     D --> E["apply fault i; wait for injection"]
@@ -100,6 +101,10 @@ not exercise it.
   samples only; failures count against availability.
 - PromQL: instant query, must return a scalar or exactly one series.
   Good when the value is within `min` / `max`.
+- Before the baseline, a warm-up samples every probe until it ends in a
+  healthy streak (bounded by `target.ready_timeout_s`) and discards
+  those samples: rollout status does not cover the NodePort path or the
+  metrics pipeline.
 - Baseline and recovery windows stop at `duration_s`. During-window
   probes run on background threads for the whole experiment phase, and
   the gate scores a snapshot taken at stop, so a request still in

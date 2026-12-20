@@ -210,8 +210,12 @@ flowchart LR
    run in parallel, then `run` waits for every Deployment, StatefulSet,
    and DaemonSet to roll out. On CI, cluster creation takes 19 to 23
    seconds and this step 14 to 17 more.
-4. **Baseline.** Every probe samples for `duration_s`. If the baseline
-   already breaches an SLO, no fault is injected, every experiment is
+4. **Baseline.** First, each probe samples until it answers (three good
+   HTTP samples in a row), for up to `target.ready_timeout_s`. Those
+   samples are discarded, because a finished rollout does not yet mean
+   the NodePort path answers. Then every probe samples for
+   `duration_s`. If the baseline already breaches an SLO, no fault is
+   injected, every experiment is
    recorded as skipped, and the gate fails. Testing resilience from an
    unhealthy start proves nothing. This is the steady-state hypothesis
    check from the

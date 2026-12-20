@@ -7,6 +7,9 @@ run in three windows:
     * during     - while experiments run, in background threads
     * recovery   - after chaos stops, to verify steady state returns
 
+A warm-up before the baseline waits until every probe answers; its
+samples are discarded.
+
 Every sample carries the wall-clock time its request started, so the
 analysis module can attribute each sample to the experiment that was
 active when it was taken.
@@ -30,7 +33,7 @@ from chaos_ci_runner.config import HttpProbeSpec, PrometheusProbeSpec
 
 log = logging.getLogger("chaos_ci_runner")
 
-WindowName = Literal["baseline", "during", "recovery"]
+WindowName = Literal["warmup", "baseline", "during", "recovery"]
 ProbeKind = Literal["http", "prometheus"]
 
 # Consecutive good samples that count as "healthy again". Three HTTP
@@ -456,3 +459,34 @@ def wait_for_recovery(
         if recovered or current >= deadline:
             return current, recovered
         sleep(min(poll_s, max(0.0, deadline - current)))
+
+
+def wait_until_answering(
+    http_specs: Sequence[HttpProbeSpec],
+    prom_specs: Sequence[PrometheusProbeSpec],
+    *,
+    prom_url: str,
+    timeout_s: float,
+) -> tuple[float, bool]:
+    """Sample every probe until each one is healthy, then discard the samples.
+
+    A finished rollout means the pods are Ready, not that the NodePort path
+    or the metrics pipeline answers yet. Measuring the baseline in that gap
+    fails the steady-state precondition on startup noise. Returns the
+    seconds waited and whether every probe became healthy in time.
+    """
+    live: list[BackgroundProbe | BackgroundPrometheusProbe] = [
+        BackgroundProbe(spec, window="warmup") for spec in http_specs
+    ]
+    live += [
+        BackgroundPrometheusProbe(spec, base_url=prom_url, window="warmup") for spec in prom_specs
+    ]
+    started = time.time()
+    for probe in live:
+        probe.start()
+    try:
+        ended, healthy = wait_for_recovery(live, since=started, timeout_s=timeout_s)
+    finally:
+        for probe in live:
+            probe.stop()
+    return ended - started, healthy
