@@ -5,7 +5,8 @@ break, on every pull request. It deploys the application into a
 throwaway k3d cluster inside the CI job, injects real faults with
 [Chaos Mesh](https://chaos-mesh.org) (pods dying, dependencies slowing
 down or disappearing, packet loss, CPU and memory pressure, clock skew),
-measures what users would have seen, and fails the build when the
+Kubernetes itself (node drain), or [LitmusChaos](https://litmuschaos.io)
+experiments, measures what users would have seen, and fails the build when the
 application does not hold its SLOs. Each failure comes with what to
 change.
 
@@ -88,9 +89,12 @@ every run.
 **Infra SRE:**
 
 - Validates platform-level guarantees with infrastructure faults: pod
-  loss, container restarts, network delay, loss, and partition, CPU and
-  memory pressure, and clock skew. Each tests replicas, PDBs, probes,
-  resource requests and limits, and topology spread.
+  loss, container restarts, node drain, network delay, loss, and
+  partition, CPU and memory pressure, and clock skew. Each tests
+  replicas, PDBs, probes, resource requests and limits, and topology
+  spread. Node drain runs on a real multi-node k3d cluster
+  (`cluster.agents`) through the Eviction API, so PDBs are enforced
+  the way `kubectl drain` enforces them in production.
 - `discover` flags the same risks statically, before a cluster exists
   (nine checks, with the fault that would expose each one).
 - Ships a Chaos Mesh install that works on current GitHub-hosted runner
@@ -110,7 +114,8 @@ every run.
 - A stable contract for any CI system or dashboard: exit codes 0, 1, and
   2, `report.json` (schema 2), and JUnit XML.
 - Per-service criticality tiers set the allowed score drop. Engines are
-  adapters (Chaos Mesh, experimental Litmus), and nothing touches a
+  adapters (Chaos Mesh, the LitmusChaos operator, and plain Kubernetes
+  for node drain), all scored by the same model, and nothing touches a
   shared or production cluster.
 - Predictable cost: one scenario takes 1.5 to 2.5 minutes on a standard
   GitHub-hosted runner, and scenarios run in parallel.
@@ -196,8 +201,8 @@ flowchart LR
    | CCR003 | low | no livenessProbe | — |
    | CCR004 | medium | no CPU or memory requests | cpu-stress |
    | CCR005 | medium | no memory limit | memory-stress |
-   | CCR006 | medium | 2+ replicas but no PodDisruptionBudget | pod-kill |
-   | CCR007 | low | replicas not spread across nodes or zones | — |
+   | CCR006 | medium | 2+ replicas but no PodDisruptionBudget | node-drain |
+   | CCR007 | low | replicas not spread across nodes or zones | node-drain |
    | CCR008 | medium | image not pinned (no tag, `latest`, no digest) | — |
    | CCR009 | low | served container without a preStop hook | pod-kill |
 
@@ -208,7 +213,7 @@ flowchart LR
    env and writes the starter config.
 2. **Validate and plan.** `validate` loads the schema and checks that
    manifest namespaces agree with `target.namespace`. `plan` prints the
-   rendered Chaos Mesh objects.
+   rendered Chaos Mesh objects, Litmus ChaosEngines, and drain plans.
 3. **Prepare.** `run` creates a k3d cluster. Installing Chaos Mesh,
    deploying the application, and (optionally) installing Prometheus
    run in parallel, then `run` waits for every Deployment, StatefulSet,
@@ -229,7 +234,10 @@ flowchart LR
    background threads. For each experiment, `run` applies the Chaos
    Mesh object and confirms injection from its status records (every
    target must report `injectedCount > 0`). It holds for `duration_s`,
-   deletes the object, and waits for Chaos Mesh to undo the fault. Then
+   deletes the object, and waits for Chaos Mesh to undo the fault.
+   Litmus experiments start at the operator's first `ChaosInject` event
+   and end at the final ChaosResult; a node drain cordons, drains, holds,
+   and uncordons. Then
    it waits until every probe is healthy again (three consecutive good
    HTTP samples), up to `gate.recovery_timeout_s`, before the next
    fault starts.
@@ -367,7 +375,7 @@ experiments:
     weight: 10                            # 0-10, importance in the score
 ```
 
-| Template | Chaos Mesh kind | Exercises |
+| Template | Engine / kind | Exercises |
 |---|---|---|
 | `pod-kill` | PodChaos | redundancy, readiness gating, restart time (`grace_period_s` > 0 is a graceful eviction) |
 | `pod-failure` | PodChaos | redundancy during a sustained instance outage (`mode: all` is a full dependency outage) |
@@ -381,10 +389,16 @@ experiments:
 | `cpu-stress` | StressChaos | CPU headroom, throttling, autoscaling |
 | `memory-stress` | StressChaos | memory limits, OOM behavior, restart recovery |
 | `time-skew` | TimeChaos | token expiry, certificate checks, cache TTLs |
+| `node-drain` | kubernetes / NodeDrain | PodDisruptionBudgets, spread across nodes, graceful shutdown, rescheduling (needs `cluster.agents` >= 1) |
 
-Every template is injected and removed on real Chaos Mesh by the
-`catalog` CI scenario. In the run above, all 12 injected within 0.1–1.2
-seconds. Arguments, defaults, and the hardening steps per fault are in
+Every Chaos Mesh template is injected and removed on real Chaos Mesh by
+the `catalog` CI scenario; in the run above, all 12 injected within
+0.1–1.2 seconds. `node-drain` runs in the `shop` and `shop-fragile`
+scenarios on a two-node cluster. It picks a node that runs the target's
+pods (workers before the control plane), cordons it, drains it with
+`kubectl drain` (Eviction API, so PDBs hold), keeps it cordoned for
+`duration_s`, and uncordons it. A node left cordoned fails the
+experiment. Arguments, defaults, and the hardening steps per fault are in
 [docs/fault-catalog.md](docs/fault-catalog.md), which is generated from
 the code (`chaos-ci-runner catalog --format markdown`). Raw Chaos Mesh
 specs (`kind:` + `spec:`) still work for anything the catalog does not
@@ -397,6 +411,7 @@ The shop's config, abbreviated
 
 ```yaml
 cluster:
+  agents: 1                                   # a second node, for node-drain
   port_mappings: ["30081:30081@server:0"]     # NodePort -> runner localhost
 
 target:
@@ -422,6 +437,10 @@ experiments:
     selector: { app: inventory }
     args: { mode: all }
     duration_s: 8
+  - name: inventory-node-drain
+    template: node-drain
+    selector: { app: inventory }
+    duration_s: 8
 
 gate:
   tier: standard
@@ -433,13 +452,36 @@ Prometheus probes (PromQL with `min`/`max` bounds) are available with
 `observability.prometheus: true`. Every field is described in
 [docs/chaos-yaml-reference.md](docs/chaos-yaml-reference.md).
 
+**LitmusChaos experiments.** Set `engine: litmus` to run a ChaosHub
+experiment through the official Litmus operator (litmus-core 3.31.1
+with the 3.33.0 `kubernetes-chaos` experiments, installed by `run`).
+Each experiment becomes one ChaosEngine; `params` become the
+experiment's environment variables
+([full file](examples/shop/chaos.litmus.yaml)):
+
+```yaml
+experiments:
+  - name: inventory-container-kill
+    engine: litmus
+    experiment: container-kill        # any pod-level ChaosHub experiment
+    app_label: app=inventory          # in target.namespace
+    duration_s: 10                    # TOTAL_CHAOS_DURATION
+    params: { CHAOS_INTERVAL: "5" }   # optional env overrides
+```
+
+The experiment counts as injected only when the operator emits a
+`ChaosInject` event, and it succeeds only on verdict `Pass` with no
+target left injected. The same SLO assertions and score apply as for
+Chaos Mesh.
+
 ## Examples
 
 | Directory | What it shows |
 |---|---|
 | [`examples/shop`](examples/shop) | Application-level chaos. [`k8s/shop.py`](examples/shop/k8s/shop.py) (standard library only) implements per-attempt timeouts (150 ms), one retry with full-jitter backoff, a circuit breaker (opens after 5 consecutive failed calls, tries again after 2 s), a last-good-answer fallback marked `degraded`, dependency-independent readiness, and a drain on SIGTERM. [`fragile/`](examples/shop/fragile) is a kustomize overlay that turns them off. `tests/test_shop_example.py` runs the real service code against a fake inventory. |
 | [`examples/nginx`](examples/nginx) | Infrastructure faults (pod kill, network delay) against a stateless web server. |
-| [`examples/catalog`](examples/catalog) | Every catalog template once against the shop. An injection check, not a resilience verdict. |
+| [`examples/catalog`](examples/catalog) | Every Chaos Mesh template once against the shop. An injection check, not a resilience verdict. |
+| [`examples/shop/chaos.litmus.yaml`](examples/shop/chaos.litmus.yaml) | The hardened shop under LitmusChaos pod-delete and container-kill, run by the Litmus operator. |
 
 Run the shop yourself (Linux with Docker, kubectl, Helm, and k3d):
 
@@ -552,18 +594,25 @@ This project handles three problems:
   proxy exited with it, and the port stayed redirected to nothing. The templates do inject (the `catalog` scenario checks
   that), but the shop uses `network-delay` with `to` and `pod-failure`
   for its dependency faults because those measure the caller cleanly.
-- **A CI cluster is not production.** One k3s node, small workloads,
-  synthetic probe traffic (5 requests per second in the examples).
-  This finds missing resilience patterns and regressions early. It
-  does not replace load tests or game days on real infrastructure, and
-  it must not be pointed at a production cluster.
-- **Node-level faults are out of scope** for a single-node k3d cluster:
-  node drain, zone loss, and kernel faults. Topology spread is only
-  checked statically (CCR007).
-- **The Litmus engine is experimental.** It runs ChaosHub experiments
-  as Jobs (`litmuschaos/go-runner:3.10.0`) without the Litmus operator,
-  and the self-test does not exercise it. Everything measured above is
-  Chaos Mesh.
+- **A CI cluster is not production.** One or two k3s nodes on one
+  machine, small workloads, synthetic probe traffic (5 requests per
+  second in the examples). This finds missing resilience patterns and
+  regressions early. It does not replace load tests or game days on
+  real infrastructure, and it must not be pointed at a production
+  cluster.
+- **Zone loss and kernel faults are out of scope.** k3d nodes are
+  containers on one host, so there is no real zone and no separate
+  kernel. Node drain is covered; zone spread is still only checked
+  statically (CCR007).
+- **Litmus network faults are not scoped to one dependency.** Without a
+  service mesh, Litmus's `DESTINATION_HOSTS` does not resolve to pod
+  IPs, so `pod-network-latency` and friends hit all of the target's
+  traffic, kubelet probes included. Use the Chaos Mesh templates with
+  `to` for dependency faults. Litmus windows are also longer than
+  `duration_s`: an experiment ends after Litmus has checked that the
+  targets recovered (about 15–20 s for a 10 s pod-delete), so its
+  samples are spread over more healthy time than a Chaos Mesh fault of
+  the same duration.
 - **The score summarizes the probes you write.** A run with weak probes
   scores high. `discover`'s starter config says so in its header.
 
@@ -574,7 +623,7 @@ This project handles three problems:
 | `discover -m PATH [-n NS] [-o chaos.yaml] [--fail-on high]` | no | Static findings, dependency map, starter config. `--format json` for tooling. |
 | `catalog [--format text\|json\|markdown]` | no | The fault templates and their arguments. |
 | `validate --config chaos.yaml` | no | Schema, names, and namespace agreement with the manifests. |
-| `plan --config chaos.yaml` | no | The Chaos Mesh objects `run` would apply. |
+| `plan --config chaos.yaml` | no | The Chaos Mesh objects, Litmus ChaosEngines, and drain plans `run` would apply. |
 | `schema` | no | JSON Schema for `chaos.yaml`. |
 | `doctor` | no | Checks Docker (the daemon must answer), kubectl, Helm, and k3d. |
 | `run --config chaos.yaml [-o reports] [--keep-cluster] [-v]` | yes | The full pipeline. |
@@ -596,10 +645,11 @@ chaos_ci_runner/
   cli.py              commands and the run sequence
   config.py           chaos.yaml schema (pydantic v2, extra: forbid)
   discover.py         static checks, dependency map, starter config
-  catalog.py          fault templates -> Chaos Mesh specs, hardening steps
-  cluster.py          k3d up / down
+  catalog.py          fault templates -> engine specs, hardening steps
+  cluster.py          k3d up / down, multi-node readiness
   engines/chaos_mesh.py   install, inject, verify, remove (+ runner fixes)
-  engines/litmus.py   experimental Job adapter
+  engines/litmus.py   Litmus operator install, ChaosEngine, verdicts
+  engines/kubernetes.py   node drain: cordon, Eviction-API drain, uncordon
   probes.py           HTTP and PromQL sampling, settle wait
   analysis.py         per-experiment SLIs, assertions, recommendations
   score.py            weighted probe-success score

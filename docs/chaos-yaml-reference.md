@@ -8,6 +8,7 @@ immediately).
 cluster:           # optional
   image: rancher/k3s:v1.36.8-k3s1
   wait_timeout_s: 180
+  agents: 0                # worker nodes; node-drain needs >= 1
   port_mappings: ["30080:30080@server:0"]
 
 observability:     # optional (v2)
@@ -51,14 +52,19 @@ experiments:       # required, at least one
     kind: PodChaos       # default; override for NetworkChaos / StressChaos / etc.
     spec: { ... }        # raw Chaos Mesh CRD spec body
 
-  - name: net-latency
+  - name: drain                   # node drain (kubernetes engine, template only)
+    template: node-drain
+    selector: { app: my-app }
+    duration_s: 10
+
+  - name: my-app-pod-delete
     engine: litmus
-    duration_s: 60
-    experiment: pod-network-latency   # ChaosHub experiment name
+    duration_s: 10
+    experiment: pod-delete            # ChaosHub experiment name
     app_label: app=my-app             # required for litmus
     params:                           # passed as env vars to the experiment
-      NETWORK_LATENCY: "200"
-      APP_NAMESPACE: default
+      CHAOS_INTERVAL: "5"
+      APP_KIND: deployment            # moved into the ChaosEngine's appinfo
 
 gate:
   tier: standard
@@ -75,7 +81,8 @@ gate:
 | field | default | meaning |
 |---|---|---|
 | `image` | `rancher/k3s:v1.36.8-k3s1` | k3s node image |
-| `wait_timeout_s` | `180` | how long to wait for nodes Ready |
+| `wait_timeout_s` | `180` | how long to wait for every node to be Ready |
+| `agents` | `0` | k3d worker nodes (0-3), next to the server node. `node-drain` needs at least 1, so drained pods have a node to move to |
 | `port_mappings` | `[]` | `k3d cluster create --port` values, checked at load. Example: `30080:30080@server:0`. Required if probes hit `localhost:<NodePort>`. |
 
 ### `target`
@@ -128,11 +135,12 @@ Common fields:
 | field | meaning |
 |---|---|
 | `name` | unique DNS-1123 label. Duplicates are rejected because they would overwrite one Kubernetes object |
-| `engine` | `chaos-mesh` (default) or `litmus` |
+| `engine` | `chaos-mesh` (default), `litmus`, or `kubernetes`. With `template`, the engine comes from the template (`node-drain` is `kubernetes`); setting a different one is an error |
 | `duration_s` | how long the fault is held after it is injected |
 | `weight` | 0-10, default 10. The experiment's importance in the resilience score; 0 reports it without scoring it |
 
-Chaos Mesh experiments use either a template or a raw spec, not both:
+Templated experiments (Chaos Mesh and `node-drain`) and raw Chaos Mesh
+specs use these fields; use either a template or a raw spec, not both:
 
 | field | meaning |
 |---|---|
@@ -148,7 +156,14 @@ Litmus experiments:
 |---|---|---|
 | `litmus` | `experiment` | ChaosHub experiment name |
 | `litmus` | `app_label` | target selector, e.g. `app=nginx` |
-| `litmus` | `params` (optional) | env-var-shaped params for the experiment |
+| `litmus` | `params` (optional) | env vars for the experiment, on top of `TOTAL_CHAOS_DURATION` (= `duration_s`), `CHAOS_INTERVAL` (half of it), and `FORCE=false`. `APP_NAMESPACE` and `APP_KIND` are moved into the ChaosEngine's `appinfo` instead (defaults: `target.namespace`, `deployment`) |
+
+The run installs the Litmus operator itself. The experiment is
+injected when the operator emits a `ChaosInject` event, and succeeds on
+verdict `Pass` with no target left injected. Pod-level experiments
+(`pod-delete`, `container-kill`, `pod-cpu-hog`, ...) work as is.
+Network experiments hit all of the target's traffic: without a service
+mesh, `DESTINATION_HOSTS` cannot be narrowed to one service.
 
 ### `gate`
 

@@ -117,13 +117,27 @@ What this lets teams say:
   template must inject and be removed).
 - k3s and kubectl v1.36.8, k3d v5.9.0, Helm v3.22.2.
 
+## v0.9 - Litmus operator, node drain, multi-node clusters (shipped)
+
+- The Litmus engine runs on the official operator: litmus-core 3.31.1
+  and the 3.33.0 `kubernetes-chaos` experiments, one ChaosEngine per
+  experiment. Injection is the first `ChaosInject` event, the window
+  ends at the final ChaosResult, and success needs verdict `Pass` with
+  no target left injected. The `litmus` self-test scenario runs the
+  hardened shop under pod-delete and container-kill.
+- `node-drain` template on a new `kubernetes` engine: cordon, drain
+  through the Eviction API (PDBs honored), hold, uncordon. A node left
+  cordoned fails the experiment.
+- `cluster.agents` adds k3d worker nodes; node readiness waits for all
+  of them. The shop scenarios run on two nodes and include a drain.
+- `discover` maps CCR006 (no PDB) and CCR007 (no spread) to
+  `node-drain`, and failed drains get those findings as likely causes.
+
 ## Future
 
 - HTTP-level faults that do not route kubelet probes through a proxy
   (for example a service-mesh fault filter when a mesh is present).
-
-- First-class LitmusChaos via the operator's `ChaosEngine` CR (Helm
-  install of `litmus-operator`, status watched on `ChaosResult`).
+- Zone-loss faults once a multi-zone CI cluster is practical.
 - AIOps: deploy [Prometheus Anomaly Detector](https://github.com/AICoE/prometheus-anomaly-detector)
   alongside Prometheus to flag unexpected metric anomalies (cascading
   failures we did not inject) during the chaos window.

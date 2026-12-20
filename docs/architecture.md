@@ -10,14 +10,15 @@ means.
 
 | Module | Responsibility |
 |---|---|
-| `config` | pydantic v2 schema for `chaos.yaml` (`extra: forbid`); expands catalog templates into Chaos Mesh specs at load time. |
+| `config` | pydantic v2 schema for `chaos.yaml` (`extra: forbid`); expands catalog templates into engine specs at load time. |
 | `discover` | Static resilience checks (CCR001-CCR009), dependency map from container env, starter `chaos.yaml`, manifest loading (file, directory, kustomization). |
 | `catalog` | Fault templates: Chaos Mesh kind and spec, what each fault exercises, hardening steps. `docs/fault-catalog.md` is generated from it. |
-| `cluster` | k3d cluster lifecycle (`up` / `down`). |
+| `cluster` | k3d cluster lifecycle (`up` / `down`), with `cluster.agents` worker nodes; waits until every node is Ready. |
 | `shell` | The only place that calls subprocess (kubectl, helm, k3d). |
 | `engines.base` | `ChaosEngine` protocol, `ExperimentResult`, kubectl helpers. |
 | `engines.chaos_mesh` | Lean Helm install, daemon patch for nft kernels, apply, injection check, removal with finalizer handling. |
-| `engines.litmus` | Experimental: ChaosHub experiments as Kubernetes Jobs, no operator. |
+| `engines.litmus` | Litmus operator install (Helm), one ChaosEngine per experiment, injection from `ChaosInject` events, verdict from the ChaosResult. |
+| `engines.kubernetes` | Node drain with kubectl: node choice, cordon, Eviction-API drain, hold, uncordon. |
 | `probes` | HTTP and PromQL sampling with per-sample timestamps; baseline / during / recovery windows; the settle wait between faults. |
 | `analysis` | Attributes during-window samples to experiments; availability, latency percentiles, burn rate, time to recover, assertions; recommendations for failed faults. |
 | `score` | Weighted probe-success resilience score (`weighted-probe-success/v1`). |
@@ -40,7 +41,7 @@ flowchart TD
     B -->|baseline breaches an SLO| K["all experiments skipped"]
     B --> D["start during-window probes (threads)"]
     D --> E["apply fault i; wait for injection"]
-    E --> H["hold duration_s; delete; wait for Chaos Mesh to undo it"]
+    E --> H["hold duration_s; remove; wait for the engine to undo it"]
     H --> W["settle: wait until every probe is healthy"]
     W -->|more experiments| E
     W --> R["stop during probes; recovery window"]
@@ -88,11 +89,45 @@ fault may still be in place.
 
 ## Litmus engine
 
-Experimental. No operator or portal: `run_experiment` renders a single
-`batch/v1` Job running `litmuschaos/go-runner -name <experiment>` with
-the env vars the operator would set, plus a namespace, service account,
-and ClusterRole, and watches the Job to completion. The self-test does
-not exercise it.
+**Install.** Two Helm releases in the `litmus` namespace: the
+`litmus-core` 3.31.1 chart (chaos-operator, CRDs) and the
+`kubernetes-chaos` 3.33.0 chart (ChaosExperiments plus the
+`k8s-chaos-admin` service account), both from the litmus-helm release
+assets. Images come from Docker Hub at 3.33.0, with containerd and
+k3s's socket configured for helper-based experiments. A throwaway pod
+pre-pulls `go-runner` (every experiment and helper pod uses it) while
+the application deploys. All litmus Deployments are awaited once.
+
+**Inject.** Each experiment is one ChaosEngine in `litmus` targeting
+`appns` (the run namespace unless `APP_NAMESPACE` is set), `applabel`,
+and `appkind` (`APP_KIND`, default `deployment`), with
+`TOTAL_CHAOS_DURATION`, `CHAOS_INTERVAL` (half the duration),
+`FORCE=false`, and the remaining `params` as env. A stale ChaosResult
+of the same name is deleted first. Injection time is the first
+`ChaosInject` event on the engine. The runner and experiment pods take
+10-25 seconds to start, and samples from that time say nothing about
+the fault, so the experiment's window starts at that event.
+
+**Finish.** The experiment ends when its ChaosResult reaches a final
+phase. Litmus writes it after the last injection is over and any
+helper has reverted it; the operator's status update and engine
+cleanup after that are not part of the window. Success needs verdict
+`Pass`, a `ChaosInject` event, and no target still `injected`. On
+timeout the engine is set to `engineState: stop` before deletion; an
+engine that cannot be deleted fails the experiment.
+
+## Kubernetes engine (node drain)
+
+Picks the node to drain from where the target's pods run: worker nodes
+before the control plane, then the node with most target pods. It
+refuses when fewer than two schedulable nodes exist, because the
+evicted pods would have nowhere to go. Then `kubectl cordon`,
+`kubectl drain --ignore-daemonsets --delete-emptydir-data --force
+--timeout=90s` (the Eviction API, so PodDisruptionBudgets are honored),
+a hold for `duration_s`, and `kubectl uncordon` in a `finally`. A
+drain that a PDB blocks still counts as injected (the node was
+cordoned and drained as far as the PDB allowed), and the message says
+so. A node still cordoned afterwards fails the experiment.
 
 ## Probes
 
