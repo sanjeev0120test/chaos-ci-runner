@@ -134,6 +134,9 @@ class ObservabilitySpec(BaseModel):
 class ExperimentSpec(BaseModel):
     """A single chaos experiment.
 
+    `template` => a fault from the catalog (`chaos-ci-runner catalog`).
+        `selector` picks the pods by label and `args` tunes the fault. The
+        runner renders the Chaos Mesh `kind` and `spec`.
     `engine="chaos-mesh"` => `spec` is the `spec` of a Chaos Mesh CRD
         (e.g., PodChaos, NetworkChaos). The runner wraps it with the right
         apiVersion/kind based on `kind`.
@@ -145,7 +148,19 @@ class ExperimentSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    engine: Literal["chaos-mesh", "litmus"]
+    engine: Literal["chaos-mesh", "litmus"] = "chaos-mesh"
+    template: str | None = Field(
+        default=None,
+        description="Fault catalog entry, e.g. pod-kill or http-error. Excludes `spec`.",
+    )
+    selector: dict[str, str] | None = Field(
+        default=None,
+        description="Pod labels the template targets in target.namespace, e.g. {app: api}.",
+    )
+    args: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Template arguments; see `chaos-ci-runner catalog`.",
+    )
     duration_s: int = Field(30, ge=1, le=900)
     weight: int = Field(
         10,
@@ -184,10 +199,48 @@ class ExperimentSpec(BaseModel):
     def _normalize_kind(cls, v: str | None) -> str | None:
         return v if v else None
 
+    def expand_template(self, namespace: str) -> None:
+        """Replace `template` + `selector` + `args` with the Chaos Mesh kind and spec."""
+        if self.template is None:
+            if self.selector or self.args:
+                raise ValueError(
+                    f"experiment '{self.name}': `selector` and `args` need a `template`"
+                )
+            return
+        if self.engine != "chaos-mesh":
+            raise ValueError(f"experiment '{self.name}': templates run on the chaos-mesh engine")
+        from chaos_ci_runner.catalog import render
+
+        try:
+            kind, spec = render(
+                self.template,
+                selector=self.selector or {},
+                namespace=namespace,
+                args=self.args,
+            )
+        except ValueError as e:
+            raise ValueError(f"experiment '{self.name}': {e}") from None
+        # A normalized config printed by `validate` carries both; that is fine.
+        if (self.kind or self.spec) and (self.kind, self.spec) != (kind, spec):
+            raise ValueError(
+                f"experiment '{self.name}': use either `template` or `kind`/`spec`, not both"
+            )
+        self.kind, self.spec = kind, spec
+
     def validate_engine_fields(self) -> None:
         """Cross-field invariants per engine."""
         if self.engine == "chaos-mesh" and not self.spec:
-            raise ValueError(f"experiment '{self.name}': chaos-mesh engine requires `spec`")
+            raise ValueError(
+                f"experiment '{self.name}': chaos-mesh engine requires `template` or `spec`"
+            )
+        if self.engine == "chaos-mesh" and self.kind:
+            from chaos_ci_runner.catalog import CHAOS_MESH_KINDS
+
+            if self.kind not in CHAOS_MESH_KINDS:
+                raise ValueError(
+                    f"experiment '{self.name}': kind {self.kind!r} is not a Chaos Mesh kind; "
+                    f"expected one of {', '.join(sorted(CHAOS_MESH_KINDS))}"
+                )
         if self.engine == "litmus":
             if not self.experiment:
                 raise ValueError(f"experiment '{self.name}': litmus engine requires `experiment`")
@@ -273,6 +326,7 @@ class ChaosConfig(BaseModel):
                 "experiment names must be unique; duplicate names overwrite one Kubernetes object"
             )
         for exp in self.experiments:
+            exp.expand_template(self.target.namespace)
             exp.validate_engine_fields()
         if self.steady_state.prometheus_probes and not self.observability.prometheus:
             raise ValueError(

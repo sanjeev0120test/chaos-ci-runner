@@ -146,6 +146,24 @@ def schema() -> None:
 
 
 @app.command()
+def catalog(
+    fmt: Annotated[str, typer.Option("--format", "-f", help="text, markdown, or json")] = "text",
+) -> None:
+    """List the fault templates usable as `template:` in chaos.yaml."""
+    from chaos_ci_runner.catalog import catalog_json, catalog_markdown, catalog_text
+
+    if fmt == "json":
+        typer.echo(json.dumps(catalog_json(), indent=2))
+    elif fmt == "markdown":
+        typer.echo(catalog_markdown(), nl=False)
+    elif fmt == "text":
+        typer.echo(catalog_text())
+    else:
+        console.print(f"[red]unknown format:[/red] {fmt}")
+        raise typer.Exit(code=2)
+
+
+@app.command()
 def doctor(
     verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
 ) -> None:
