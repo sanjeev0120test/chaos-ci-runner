@@ -238,7 +238,12 @@ def _env_values(workload: Workload) -> list[str]:
     return values
 
 
-def _check(workload: Workload, services: list[Service], pdbs, hpa_min) -> list[Finding]:
+def _check(
+    workload: Workload,
+    services: list[Service],
+    pdbs: list[dict[str, Any]],
+    hpa_min: dict[str, int],
+) -> list[Finding]:
     found: list[Finding] = []
     ref = workload.ref
     served = _service_for(workload, services) is not None

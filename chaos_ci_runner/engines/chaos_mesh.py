@@ -139,6 +139,8 @@ def daemon_nft_patch(daemonset: dict[str, Any]) -> list[dict[str, Any]]:
         command = container.get("command") or []
         if command[:3] == ["/bin/sh", "-c", NFT_WRAPPER]:
             return []
+        if not command:
+            raise ValueError(f"{DAEMON} has no command to wrap")
         return [
             {
                 "op": "replace",
@@ -180,8 +182,8 @@ def chaos_mesh_terminal_status(
 
     Only an injected fault can succeed. Chaos Mesh moves to Stop when the
     duration elapses whether or not injection ever worked, and reports
-    Paused when the controller rejects the experiment; both used to count
-    as success, which scored a fault that never happened as a pass.
+    Paused when the controller rejects the experiment, so neither proves
+    the fault happened.
     """
     stopped = phase == "Stop" or conditions.get("AllRecovered") == "True"
     paused = conditions.get("Paused") == "True"

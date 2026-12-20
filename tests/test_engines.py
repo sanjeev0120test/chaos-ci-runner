@@ -157,6 +157,9 @@ def test_daemon_patch_wraps_the_command_once() -> None:
     assert daemon_nft_patch(ds) == []
     with pytest.raises(ValueError):
         daemon_nft_patch({"spec": {}})
+    ds["spec"]["template"]["spec"]["containers"][1]["command"] = []
+    with pytest.raises(ValueError, match="no command"):
+        daemon_nft_patch(ds)
 
 
 def test_injection_errors_report_the_latest_failure_per_target() -> None:
