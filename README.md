@@ -629,8 +629,4 @@ host daemon.
 
 Further reading: [architecture](docs/architecture.md),
 [chaos.yaml reference](docs/chaos-yaml-reference.md),
-[fault catalog](docs/fault-catalog.md), [roadmap](docs/roadmap.md).
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+[fault catalog](docs/fault-catalog.md), [roadmap](docs/roadmap.md)
