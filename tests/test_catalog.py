@@ -64,7 +64,25 @@ def test_partition_targets_the_other_side() -> None:
         args={"to": {"app": "inventory"}},
     )
     assert spec["action"] == "partition"
+    assert spec["direction"] == "both"
     assert spec["target"]["selector"]["labelSelectors"] == {"app": "inventory"}
+
+
+def test_delay_can_be_limited_to_traffic_towards_one_service() -> None:
+    _, everywhere = render("network-delay", selector={"app": "db"}, namespace="shop", args={})
+    assert "target" not in everywhere
+    _, towards_api = render(
+        "network-delay",
+        selector={"app": "inventory"},
+        namespace="shop",
+        args={"latency": "2s", "to": {"app": "api"}},
+    )
+    assert towards_api["delay"]["latency"] == "2s"
+    assert towards_api["direction"] == "to"
+    assert towards_api["target"] == {
+        "mode": "all",
+        "selector": {"namespaces": ["shop"], "labelSelectors": {"app": "api"}},
+    }
 
 
 @pytest.mark.parametrize(

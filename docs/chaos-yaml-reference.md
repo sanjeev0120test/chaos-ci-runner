@@ -6,7 +6,7 @@ immediately).
 
 ```yaml
 cluster:           # optional
-  image: rancher/k3s:v1.30.4-k3s1
+  image: rancher/k3s:v1.36.8-k3s1
   wait_timeout_s: 180
   port_mappings: ["30080:30080@server:0"]
 
@@ -64,7 +64,7 @@ gate:
 
 | field | default | meaning |
 |---|---|---|
-| `image` | `rancher/k3s:v1.30.4-k3s1` | k3s node image |
+| `image` | `rancher/k3s:v1.36.8-k3s1` | k3s node image |
 | `wait_timeout_s` | `180` | how long to wait for nodes Ready |
 | `port_mappings` | `[]` | `k3d cluster create --port` values, checked at load. Example: `30080:30080@server:0`. Required if probes hit `localhost:<NodePort>`. |
 

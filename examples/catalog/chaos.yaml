@@ -1,0 +1,100 @@
+# Every template in the fault catalog, once, against the hardened shop.
+#
+# This is an injection check, not a resilience verdict. It proves each
+# template injects on a real Chaos Mesh install and is removed again: an
+# experiment that does not inject, or that Chaos Mesh cannot undo, fails
+# the gate. Probe breaches and the steady-state comparison are reported
+# but do not fail it, because several of these faults are meant to hurt.
+cluster:
+  port_mappings:
+    - "30081:30081@server:0"
+
+target:
+  manifest: ../shop/k8s
+  namespace: shop
+  ready_timeout_s: 90
+
+steady_state:
+  hypothesis: Every catalog template injects into the shop and is removed again.
+  http_probes:
+    - name: checkout
+      url: http://localhost:30081/checkout?sku=sku-1
+      success_rate_pct: 99
+      latency_p99_ms: 500
+      timeout_ms: 2000
+      duration_s: 3
+      interval_ms: 200
+
+experiments:
+  - name: pod-kill
+    template: pod-kill
+    selector: { app: inventory }
+    duration_s: 5
+
+  - name: pod-failure
+    template: pod-failure
+    selector: { app: inventory }
+    duration_s: 5
+
+  - name: container-kill
+    template: container-kill
+    selector: { app: inventory }
+    args: { container: inventory }
+    duration_s: 5
+
+  - name: network-delay
+    template: network-delay
+    selector: { app: inventory }
+    args: { latency: 100ms, to: { app: api } }
+    duration_s: 5
+
+  - name: network-loss
+    template: network-loss
+    selector: { app: inventory }
+    args: { loss_pct: 30, to: { app: api } }
+    duration_s: 5
+
+  - name: network-partition
+    template: network-partition
+    selector: { app: inventory }
+    args: { to: { app: api } }
+    duration_s: 5
+
+  - name: cpu-stress
+    template: cpu-stress
+    selector: { app: inventory }
+    duration_s: 5
+
+  - name: memory-stress
+    template: memory-stress
+    selector: { app: inventory }
+    args: { size: 32MB }
+    duration_s: 5
+
+  - name: time-skew
+    template: time-skew
+    selector: { app: api }
+    duration_s: 5
+
+  - name: http-abort
+    template: http-abort
+    selector: { app: inventory }
+    args: { port: 8080, path: "/items/*" }
+    duration_s: 5
+
+  - name: http-delay
+    template: http-delay
+    selector: { app: inventory }
+    args: { port: 8080, path: "/items/*", delay: 1s }
+    duration_s: 5
+
+  - name: http-error
+    template: http-error
+    selector: { app: inventory }
+    args: { port: 8080, path: "/items/*", code: 503 }
+    duration_s: 5
+
+gate:
+  fail_on_probe_breach: false
+  require_steady_state_return: false
+  recovery_timeout_s: 15

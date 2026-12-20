@@ -46,7 +46,7 @@ jobs:
         run: |
           uv run chaos-ci-runner version
           uv run chaos-ci-runner catalog > /dev/null
-          for cfg in examples/nginx/chaos.yaml examples/shop/chaos.yaml examples/shop/chaos.fragile.yaml; do
+          for cfg in examples/*/chaos*.yaml; do
             uv run chaos-ci-runner validate --config "$cfg" > /dev/null
           done
           uv run chaos-ci-runner discover -m examples/shop/k8s -n shop --fail-on low

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from chaos_ci_runner.config import ExperimentSpec
+from chaos_ci_runner.engines import chaos_mesh
 from chaos_ci_runner.engines.chaos_mesh import (
     NFT_WRAPPER,
     any_injected,
@@ -176,6 +179,33 @@ def test_injection_errors_report_the_latest_failure_per_target() -> None:
     assert injection_errors(obj) == ["default/nginx-a: netem missing"]
     assert injection_errors({}) == []
     assert injection_errors({"status": None}) == []
+
+
+@pytest.mark.parametrize(
+    ("leftover", "expected"),
+    [("", "succeeded"), ("chaos-mesh did not recover PodChaos/x", "failed")],
+)
+def test_a_fault_chaos_mesh_cannot_undo_fails_the_experiment(
+    monkeypatch: pytest.MonkeyPatch, leftover: str, expected: str
+) -> None:
+    injected_and_stopped = {
+        "status": {
+            "conditions": [{"type": "AllInjected", "status": "True"}],
+            "experiment": {
+                "desiredPhase": "Stop",
+                "containerRecords": [{"id": "shop/a", "injectedCount": 1}],
+            },
+        }
+    }
+    monkeypatch.setattr(chaos_mesh, "kubectl_apply", lambda *_a, **_k: None)
+    monkeypatch.setattr(chaos_mesh, "kubectl_get_json", lambda *_a, **_k: injected_and_stopped)
+    engine = chaos_mesh.ChaosMeshEngine()
+    monkeypatch.setattr(engine, "_remove", lambda *_a, **_k: leftover)
+    exp = ExperimentSpec(name="kill", template="pod-kill", selector={"app": "shop"}, duration_s=5)
+    result = engine.run_experiment(SimpleNamespace(env={}), exp)
+    assert result.status == expected
+    assert result.injected_at is not None
+    assert leftover in result.message
 
 
 def test_litmus_job_manifest_requires_fields() -> None:

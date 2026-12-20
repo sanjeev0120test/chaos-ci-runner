@@ -5,15 +5,15 @@ inputs:
   kubectl-version:
     description: kubectl release tag
     required: false
-    default: v1.30.4
+    default: v1.36.8
   helm-version:
     description: Helm release tag
     required: false
-    default: v3.15.4
+    default: v3.22.2
   k3d-version:
     description: k3d release tag
     required: false
-    default: v5.7.4
+    default: v5.9.0
   kernel-modules:
     description: Space-separated kernel modules to load on the runner. Empty skips the step.
     required: false

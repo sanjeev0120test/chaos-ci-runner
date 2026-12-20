@@ -359,6 +359,8 @@ class ChaosMeshEngine:
         if leftover:
             log.warning("[chaos-mesh] %s", leftover)
             message = f"{message}; {leftover}" if message else leftover
+            if status == "succeeded":
+                status = "failed"
         return ExperimentResult(
             name=exp.name,
             engine=self.name,

@@ -42,7 +42,7 @@ def _new_name() -> str:
 def up(
     *,
     name: str | None = None,
-    image: str = "rancher/k3s:v1.30.4-k3s1",
+    image: str = "rancher/k3s:v1.36.8-k3s1",
     wait_timeout_s: int = 180,
     api_port: int = 0,
     port_mappings: list[str] | None = None,

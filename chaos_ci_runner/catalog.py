@@ -71,6 +71,7 @@ _MODE_ARGS = {
     "value": Arg(str, None, help="count or percent for fixed / *-percent modes"),
 }
 _ALL_MODE_ARGS = {**_MODE_ARGS, "mode": Arg(str, "all", help=_MODE_ARGS["mode"].help)}
+_TO_ARG = Arg(dict, None, help="label selector; only packets to these pods are affected")
 
 
 def _http_target(a: dict[str, Any]) -> dict[str, Any]:
@@ -144,7 +145,7 @@ _register(
     Fault(
         name="network-delay",
         kind="NetworkChaos",
-        summary="Add latency to every packet the selected pods send.",
+        summary="Add latency to packets the selected pods send (all, or only to `to`).",
         exercises="client timeouts, latency budgets, thread and connection pool sizing",
         hardening=(
             "Set explicit client timeouts below the caller's own latency budget.",
@@ -155,6 +156,7 @@ _register(
             **_ALL_MODE_ARGS,
             "latency": Arg(str, "200ms", help="added delay, e.g. 200ms"),
             "jitter": Arg(str, "0ms", help="random variation around latency"),
+            "to": _TO_ARG,
         },
         build=lambda a: {
             "action": "delay",
@@ -167,14 +169,18 @@ _register(
     Fault(
         name="network-loss",
         kind="NetworkChaos",
-        summary="Drop a percentage of packets the selected pods send.",
+        summary="Drop a percentage of packets the selected pods send (all, or only to `to`).",
         exercises="retries, TCP retransmission tolerance, timeouts",
         hardening=(
             "Retry idempotent calls with exponential backoff and full jitter.",
             "Cap retries with a retry budget so loss does not turn into a retry storm.",
             "Keep connect timeouts short so a lost SYN is retried quickly.",
         ),
-        args={**_ALL_MODE_ARGS, "loss_pct": Arg(int, 30, help="percent of packets dropped")},
+        args={
+            **_ALL_MODE_ARGS,
+            "loss_pct": Arg(int, 30, help="percent of packets dropped"),
+            "to": _TO_ARG,
+        },
         build=lambda a: {
             "action": "loss",
             "loss": {"loss": str(a["loss_pct"]), "correlation": "0"},
@@ -390,11 +396,12 @@ def render(
     if resolved.get("value"):
         spec["value"] = resolved["value"]
     spec.update(fault.build(resolved))
-    if template == "network-partition":
+    if resolved.get("to"):
         spec["target"] = {
             "mode": "all",
             "selector": {"namespaces": [namespace], "labelSelectors": resolved["to"]},
         }
+        spec.setdefault("direction", "to")
     return fault.kind, spec
 
 
@@ -437,16 +444,24 @@ def catalog_markdown() -> str:
         "",
         "Use any entry as `template:` in `chaos.yaml`. `selector` picks pods by label in",
         "`target.namespace`; `args` tune the fault. Every template is run against a real",
-        "Chaos Mesh install by the `catalog` scenario of the self-test workflow.",
+        "Chaos Mesh install by the `catalog` scenario of the self-test workflow, which",
+        "fails unless each one injects and is removed again.",
         "",
         "```yaml",
         "experiments:",
-        "  - name: inventory-errors",
-        "    template: http-error",
+        "  - name: inventory-slow",
+        "    template: network-delay",
         "    selector: {app: inventory}",
-        "    args: {port: 8080, path: /items/*, code: 503}",
+        "    args: {latency: 2s, to: {app: api}}",
         "    duration_s: 15",
         "```",
+        "",
+        "The `http-*` templates put a proxy (chaos-tproxy) in front of the container",
+        "port, so the kubelet's probes go through it too. On GitHub-hosted runners that",
+        "proxy dropped part of the connections, probes failed, and a container restart",
+        "during the fault left the port pointing at a proxy that had exited. Give the",
+        "target probes with headroom, or use `network-delay` / `network-partition` with",
+        "`to` when you need the caller-side effect without that coupling.",
         "",
         "| template | Chaos Mesh kind | simulates | exercises | args |",
         "|---|---|---|---|---|",

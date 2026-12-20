@@ -42,7 +42,7 @@ class ClusterSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    image: str = Field("rancher/k3s:v1.30.4-k3s1")
+    image: str = Field("rancher/k3s:v1.36.8-k3s1")
     wait_timeout_s: int = Field(180, ge=30, le=900)
     port_mappings: list[str] = Field(default_factory=list)
 

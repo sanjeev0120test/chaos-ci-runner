@@ -4,24 +4,32 @@
 
 Use any entry as `template:` in `chaos.yaml`. `selector` picks pods by label in
 `target.namespace`; `args` tune the fault. Every template is run against a real
-Chaos Mesh install by the `catalog` scenario of the self-test workflow.
+Chaos Mesh install by the `catalog` scenario of the self-test workflow, which
+fails unless each one injects and is removed again.
 
 ```yaml
 experiments:
-  - name: inventory-errors
-    template: http-error
+  - name: inventory-slow
+    template: network-delay
     selector: {app: inventory}
-    args: {port: 8080, path: /items/*, code: 503}
+    args: {latency: 2s, to: {app: api}}
     duration_s: 15
 ```
+
+The `http-*` templates put a proxy (chaos-tproxy) in front of the container
+port, so the kubelet's probes go through it too. On GitHub-hosted runners that
+proxy dropped part of the connections, probes failed, and a container restart
+during the fault left the port pointing at a proxy that had exited. Give the
+target probes with headroom, or use `network-delay` / `network-partition` with
+`to` when you need the caller-side effect without that coupling.
 
 | template | Chaos Mesh kind | simulates | exercises | args |
 |---|---|---|---|---|
 | `pod-kill` | PodChaos | Delete pods abruptly, like a node crash or an OOM kill. | redundancy, readiness gating, restart time | `mode`=one, `value`, `grace_period_s`=0 |
 | `pod-failure` | PodChaos | Make pods unavailable for the whole duration (containers replaced by pause). | redundancy during a sustained instance outage | `mode`=one, `value` |
 | `container-kill` | PodChaos | Kill one container inside the pod; the kubelet restarts it. | process restart, startup time, sidecar independence | `mode`=one, `value`, `container` (required) |
-| `network-delay` | NetworkChaos | Add latency to every packet the selected pods send. | client timeouts, latency budgets, thread and connection pool sizing | `mode`=all, `value`, `latency`=200ms, `jitter`=0ms |
-| `network-loss` | NetworkChaos | Drop a percentage of packets the selected pods send. | retries, TCP retransmission tolerance, timeouts | `mode`=all, `value`, `loss_pct`=30 |
+| `network-delay` | NetworkChaos | Add latency to packets the selected pods send (all, or only to `to`). | client timeouts, latency budgets, thread and connection pool sizing | `mode`=all, `value`, `latency`=200ms, `jitter`=0ms, `to` |
+| `network-loss` | NetworkChaos | Drop a percentage of packets the selected pods send (all, or only to `to`). | retries, TCP retransmission tolerance, timeouts | `mode`=all, `value`, `loss_pct`=30, `to` |
 | `network-partition` | NetworkChaos | Cut traffic between the selected pods and the pods in `to`. | dependency outage handling, fallbacks, readiness independence | `mode`=all, `value`, `to` (required), `direction`=both |
 | `http-error` | HTTPChaos | Replace the status code of HTTP responses the selected pods return. | callers' error handling, retries, circuit breakers, fallbacks | `mode`=all, `value`, `port` (required), `path`=*, `method`, `code`=503 |
 | `http-delay` | HTTPChaos | Delay HTTP requests before the selected pods handle them. | callers' timeouts, latency budgets, circuit breakers | `mode`=all, `value`, `port` (required), `path`=*, `method`, `delay`=1s |
