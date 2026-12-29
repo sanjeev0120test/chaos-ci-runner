@@ -10,9 +10,11 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from chaos_ci_runner.cli import app
+from chaos_ci_runner.shell import CommandError
 
 
 def test_subcommands_registered() -> None:
@@ -96,3 +98,16 @@ def test_doctor_runs_and_reports() -> None:
     # are valid outcomes for a unit test depending on the runner.
     assert result.exit_code in (0, 2), result.stdout
     assert "doctor:" in result.stdout
+
+
+def test_doctor_treats_command_timeout_as_unhealthy(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_args, **_kwargs):
+        raise CommandError("command timed out after 10s: docker info --format {{.ServerVersion}}")
+
+    monkeypatch.setattr("chaos_ci_runner.cli.shell_run", boom)
+    monkeypatch.setattr("shutil.which", lambda _tool: "/usr/bin/tool")
+    runner = CliRunner()
+    result = runner.invoke(app, ["doctor"])
+    assert result.exit_code == 2, result.stdout
+    assert "doctor:" in result.stdout
+    assert "fail" in result.stdout

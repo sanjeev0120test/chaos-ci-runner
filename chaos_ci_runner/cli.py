@@ -292,6 +292,11 @@ def doctor(
             rows.append((label, "ok" if ok else "fail", line[0] if line else ""))
             if not ok:
                 missing += 1
+        except CommandError as e:
+            # Timeouts raise CommandError even with check=False. Treat them as
+            # unhealthy tools so doctor exits 2 instead of crashing with 1.
+            rows.append((label, "fail", str(e)[:60]))
+            missing += 1
         except (ToolMissingError, FileNotFoundError, OSError) as e:
             rows.append((label, "missing", str(e)[:60]))
             missing += 1
