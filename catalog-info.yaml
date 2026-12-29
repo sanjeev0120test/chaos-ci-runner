@@ -7,5 +7,5 @@ metadata:
     github.com/project-slug: sanjeev0120test/chaos-ci-runner
 spec:
   type: service
-  lifecycle: production
+  lifecycle: beta
   owner: sanjeev0120test

@@ -157,16 +157,20 @@ experiment. The hardened build has scored 100 on every run.
    chaos-ci-runner plan     --config chaos.yaml   # the exact Chaos Mesh objects
    ```
 
-4. **Add the workflow** (`.github/workflows/chaos.yml`):
+4. **Add the workflow** (`.github/workflows/chaos.yml`). Pin the
+   reusable workflow to a release tag or a full commit SHA. `@main`
+   remains valid for existing callers.
 
    ```yaml
    name: chaos
    on: [pull_request]
    jobs:
      chaos:
-       uses: sanjeev0120test/chaos-ci-runner/.github/workflows/chaos-reusable.yml@main
+       # Prefer a release tag or 40-character commit SHA over @main.
+       uses: sanjeev0120test/chaos-ci-runner/.github/workflows/chaos-reusable.yml@<release-tag-or-sha>
        with:
          config: ./chaos.yaml
+         chaos_ci_runner_ref: <same-release-tag-or-sha>
    ```
 
 5. **Read the PR comment.** It shows the verdict, the score, the impact
@@ -506,13 +510,15 @@ chaos-ci-runner run --config examples/shop/chaos.fragile.yaml # exit 1
 
 **Reusable workflow** for your repository:
 [`chaos-reusable.yml`](.github/workflows/chaos-reusable.yml).
+Pin that workflow to a release tag or a full commit SHA. `@main` still
+works for existing callers.
 
 | Input | Default | Meaning |
 |---|---|---|
-| `config` | required | path to `chaos.yaml` in the caller repository |
-| `chaos_ci_runner_ref` | `main` | git ref of this package to install |
-| `report_dir` | `reports` | where reports are written |
-| `runner_os` | `ubuntu-latest` | GitHub-hosted runner |
+| `config` | required | relative path to `chaos.yaml` in the caller repository (`[A-Za-z0-9._/-]+`, no `..`, no leading `/`) |
+| `chaos_ci_runner_ref` | `main` | `main`, a `vX.Y.Z` tag, or a 40-character commit SHA of this package |
+| `report_dir` | `reports` | relative directory for reports (same path rules as `config`) |
+| `runner_os` | `ubuntu-latest` | `ubuntu-latest`, `ubuntu-24.04`, or `ubuntu-22.04` |
 | `comment_on_pr` | `true` | upsert one PR comment with the report |
 
 It runs `doctor`, then `run`. It downloads the last green

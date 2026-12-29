@@ -2,8 +2,8 @@ name: auto-merge
 
 # Approves and squash-merges pull requests with no human in the loop.
 #   Dependabot, Renovate and github-actions PRs: approved when opened, merged
-#   once every check has finished. Dependency updates are trusted by policy, so
-#   a failing check does not hold them; the merge leaves a comment naming it.
+#   once every check has finished. Dependency updates are held to the same gate:
+#   a failing check holds the merge.
 #   Other same-repository PRs: approved and merged once every check is green.
 #   Drafts and fork PRs are never touched. PR code is never checked out.
 #   Head branches of merged same-repository PRs are deleted while their tip is
@@ -149,13 +149,12 @@ jobs:
 
           merge() {
             local n="$1" sha="$2" title="$3" failing="$4" workflows
+            if [[ -n "$failing" ]]; then
+              log "#$n hold: refusing merge with failing checks: $failing — $title"
+              return 0
+            fi
             if gh pr merge "$n" --repo "$repo" --squash --match-head-commit "$sha"; then
               log "#$n merged at ${sha:0:12} — $title"
-              if [[ -n "$failing" ]]; then
-                gh pr comment "$n" --repo "$repo" --body \
-                  "Merged by the auto-merge policy for dependency updates although these checks failed: ${failing}." \
-                  >/dev/null || true
-              fi
               return 0
             fi
             workflows="$(retry gh pr view "$n" --repo "$repo" --json files \
@@ -215,7 +214,7 @@ jobs:
                 fi
                 log "#$n wait: ${pending} check(s) still running — $title"; return 0
               fi
-              if [[ -n "$failing" && "$bot" == false ]]; then
+              if [[ -n "$failing" ]]; then
                 log "#$n hold: failing checks: $failing — $title"; return 0
               fi
               if [[ "$bot" == false ]]; then
