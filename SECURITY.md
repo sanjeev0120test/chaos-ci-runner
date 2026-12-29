@@ -61,9 +61,11 @@ remains accepted for existing callers. Set `chaos_ci_runner_ref` to the
 same tag or SHA when you pin. Do not pass untrusted pull-request text
 into `config`, `report_dir`, `chaos_ci_runner_ref`, or `runner_os`.
 
-The nested `setup-cluster-tools` composite action is referenced at
-`@main` because a reusable workflow cannot know its own future commit
-SHA before that commit exists. Pin the reusable workflow itself.
+The nested `setup-cluster-tools` composite action is pinned to the
+commit SHA that last changed it. A reusable workflow cannot name its
+own future commit SHA before that commit exists, so the pin is updated
+whenever the composite action changes. Pin the reusable workflow itself
+to a release tag or SHA as well.
 
 ## Secrets
 
