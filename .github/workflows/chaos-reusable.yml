@@ -157,9 +157,9 @@ jobs:
 
       - name: Install kubectl, helm, and k3d
         # Action refs cannot use inputs. The Python package above still follows chaos_ci_runner_ref.
-        # Pinning this composite action to a commit SHA is impossible before that commit exists.
+        # Pin the composite action to the commit that last changed it; update the SHA with the action.
         # Consumers should pin the reusable workflow by release tag or SHA.
-        uses: sanjeev0120test/chaos-ci-runner/.github/actions/setup-cluster-tools@main
+        uses: sanjeev0120test/chaos-ci-runner/.github/actions/setup-cluster-tools@56082b1d39532343b2cb66a25d72df36b4f8270e # 56082b1
 
       - name: Doctor (preflight)
         run: uv run chaos-ci-runner doctor
