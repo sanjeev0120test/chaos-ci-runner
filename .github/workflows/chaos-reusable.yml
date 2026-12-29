@@ -1,10 +1,12 @@
 name: chaos-ci-runner (reusable)
 
-# Reusable workflow consumers call from their own repo:
+# Reusable workflow consumers call from their own repo.
+# Pin this workflow to a release tag or full commit SHA. `@main` still works
+# for existing callers.
 #
 #   jobs:
 #     chaos:
-#       uses: sanjeev0120test/chaos-ci-runner/.github/workflows/chaos-reusable.yml@main
+#       uses: sanjeev0120test/chaos-ci-runner/.github/workflows/chaos-reusable.yml@<release-tag-or-sha>
 #       with:
 #         config: ./chaos.yaml
 #
@@ -15,21 +17,21 @@ on:
   workflow_call:
     inputs:
       config:
-        description: "Path to chaos.yaml in the caller repository"
+        description: "Relative path to chaos.yaml in the caller repository"
         required: true
         type: string
       chaos_ci_runner_ref:
-        description: "Git ref of chaos-ci-runner to install"
+        description: "Git ref of chaos-ci-runner to install (main, vX.Y.Z, or a 40-character commit SHA)"
         required: false
         default: "main"
         type: string
       report_dir:
-        description: "Where to write reports/"
+        description: "Relative directory for reports/"
         required: false
         default: "reports"
         type: string
       runner_os:
-        description: "GitHub runner image"
+        description: "GitHub runner image (ubuntu-latest, ubuntu-24.04, or ubuntu-22.04)"
         required: false
         default: "ubuntu-latest"
         type: string
@@ -41,17 +43,106 @@ on:
 
 permissions:
   contents: read
-  actions: write
+  actions: read
   pull-requests: write
 
 jobs:
+  validate-inputs:
+    name: validate inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      runner_os: ${{ steps.validate.outputs.runner_os }}
+      config: ${{ steps.validate.outputs.config }}
+      report_dir: ${{ steps.validate.outputs.report_dir }}
+      chaos_ci_runner_ref: ${{ steps.validate.outputs.chaos_ci_runner_ref }}
+    steps:
+      - name: Validate workflow inputs
+        id: validate
+        env:
+          CONFIG: ${{ inputs.config }}
+          REPORT_DIR: ${{ inputs.report_dir }}
+          CHAOS_CI_RUNNER_REF: ${{ inputs.chaos_ci_runner_ref }}
+          RUNNER_OS: ${{ inputs.runner_os }}
+        run: |
+          set -euo pipefail
+
+          reject_shell_meta() {
+            local name="$1" value="$2"
+            if [[ "$value" =~ [[:cntrl:]] ]]; then
+              echo "::error::${name} contains control characters"
+              exit 1
+            fi
+            case "$value" in
+              *[\`\$\\\"\'\\\;\|\&\<\>\(\)\{\}\[\]\!\*\?\~\#]*)
+                echo "::error::${name} contains shell metacharacters"
+                exit 1
+                ;;
+            esac
+          }
+
+          validate_relpath() {
+            local name="$1" value="$2"
+            reject_shell_meta "$name" "$value"
+            if [[ -z "$value" ]]; then
+              echo "::error::${name} must be a non-empty relative path"
+              exit 1
+            fi
+            if [[ "$value" == /* ]]; then
+              echo "::error::${name} must be a relative path without a leading /"
+              exit 1
+            fi
+            if [[ "$value" == *..* ]]; then
+              echo "::error::${name} must not contain .."
+              exit 1
+            fi
+            if ! [[ "$value" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::${name} must match [A-Za-z0-9._/-]+"
+              exit 1
+            fi
+          }
+
+          reject_shell_meta chaos_ci_runner_ref "$CHAOS_CI_RUNNER_REF"
+          # main stays allowed so existing callers keep working; the value is
+          # still passed through the environment, never interpolated into run:.
+          if ! [[ "$CHAOS_CI_RUNNER_REF" =~ ^([0-9a-f]{40}|v[0-9]+\.[0-9]+\.[0-9]+|main)$ ]]; then
+            echo "::error::chaos_ci_runner_ref must be a 40-character commit SHA, a vX.Y.Z tag, or main"
+            exit 1
+          fi
+
+          validate_relpath config "$CONFIG"
+          validate_relpath report_dir "$REPORT_DIR"
+
+          reject_shell_meta runner_os "$RUNNER_OS"
+          case "$RUNNER_OS" in
+            ubuntu-latest|ubuntu-24.04|ubuntu-22.04) ;;
+            *)
+              echo "::error::runner_os must be ubuntu-latest, ubuntu-24.04, or ubuntu-22.04"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "runner_os=${RUNNER_OS}"
+            echo "config=${CONFIG}"
+            echo "report_dir=${REPORT_DIR}"
+            echo "chaos_ci_runner_ref=${CHAOS_CI_RUNNER_REF}"
+          } >> "$GITHUB_OUTPUT"
+
   chaos:
     name: chaos pipeline
-    runs-on: ${{ inputs.runner_os }}
+    needs: validate-inputs
+    runs-on: ${{ needs.validate-inputs.outputs.runner_os }}
     timeout-minutes: 20
+    env:
+      CONFIG: ${{ needs.validate-inputs.outputs.config }}
+      REPORT_DIR: ${{ needs.validate-inputs.outputs.report_dir }}
+      CHAOS_CI_RUNNER_REF: ${{ needs.validate-inputs.outputs.chaos_ci_runner_ref }}
     steps:
       - name: Checkout caller repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
@@ -62,10 +153,12 @@ jobs:
       - name: Install chaos-ci-runner
         run: |
           uv venv --clear
-          uv pip install "git+https://github.com/sanjeev0120test/chaos-ci-runner.git@${{ inputs.chaos_ci_runner_ref }}"
+          uv pip install "git+https://github.com/sanjeev0120test/chaos-ci-runner.git@${CHAOS_CI_RUNNER_REF}"
 
       - name: Install kubectl, helm, and k3d
         # Action refs cannot use inputs. The Python package above still follows chaos_ci_runner_ref.
+        # Pinning this composite action to a commit SHA is impossible before that commit exists.
+        # Consumers should pin the reusable workflow by release tag or SHA.
         uses: sanjeev0120test/chaos-ci-runner/.github/actions/setup-cluster-tools@main
 
       - name: Doctor (preflight)
@@ -74,8 +167,8 @@ jobs:
       - name: Run chaos pipeline
         run: |
           uv run chaos-ci-runner run \
-            --config "${{ inputs.config }}" \
-            --report-dir "${{ inputs.report_dir }}" \
+            --config "$CONFIG" \
+            --report-dir "$REPORT_DIR" \
             --verbose
 
       - name: Fetch previous successful run as baseline
@@ -108,9 +201,9 @@ jobs:
         run: |
           if [ -f baseline/report.json ]; then
             uv run chaos-ci-runner regression \
-              --current "${{ inputs.report_dir }}/report.json" \
+              --current "${REPORT_DIR}/report.json" \
               --baseline baseline/report.json \
-              --config "${{ inputs.config }}"
+              --config "$CONFIG"
           else
             echo "baseline missing; skipping regression check"
           fi
@@ -123,7 +216,9 @@ jobs:
             const fs = require('fs');
             const path = require('path');
             const marker = '<!-- chaos-ci-runner-report -->';
-            const md = path.join('${{ inputs.report_dir }}', 'report.md');
+            const reportDir = process.env.REPORT_DIR;
+            if (!reportDir) { core.info('REPORT_DIR is unset, skipping'); return; }
+            const md = path.join(reportDir, 'report.md');
             if (!fs.existsSync(md)) { core.info('no report.md, skipping'); return; }
             const body = marker + '\n' + fs.readFileSync(md, 'utf8') +
               `\n\n_posted by chaos-ci-runner on \`${context.sha.substring(0,7)}\`_`;
@@ -155,4 +250,4 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: chaos-report
-          path: ${{ inputs.report_dir }}/
+          path: ${{ env.REPORT_DIR }}/
