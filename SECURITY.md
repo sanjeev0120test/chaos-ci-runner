@@ -73,5 +73,6 @@ Actions secrets.
 
 ## Dependency policy
 
-Dependabot security fixes merge only after checks succeed. Non-security
-major updates stay open.
+The `main` ruleset requires a pull request plus `lint + unit tests` and
+`secrets scan`. Dependabot security fixes merge only after checks succeed.
+Non-security major updates stay open. Direct pushes to `main` are blocked.
