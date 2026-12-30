@@ -27,7 +27,7 @@ spec:
         runAsUser: 65534
       containers:
         - name: inventory
-          image: public.ecr.aws/docker/library/python:3.13-alpine
+          image: docker.io/library/python:3.13-alpine
           command: ["python", "-u", "/app/shop.py"]
           env:
             - name: ROLE

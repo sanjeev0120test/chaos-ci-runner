@@ -5,7 +5,7 @@
 # runner: -v /var/run/docker.sock:/var/run/docker.sock
 #
 # Versions are pinned for reproducibility; bump them in PRs.
-FROM python:3.11-slim AS base
+FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS base
 
 ARG KUBECTL_VERSION=v1.36.8
 ARG HELM_VERSION=v3.22.2
