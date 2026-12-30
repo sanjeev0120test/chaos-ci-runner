@@ -90,6 +90,25 @@ jobs:
       - name: Doctor (preflight)
         run: uv run chaos-ci-runner doctor
 
+      # Anonymous pulls from one registry get rate limited (HTTP 429), which
+      # times out the rollout. Pull once on the host from whichever mirror
+      # answers and copy the image into the cluster.
+      - name: Fetch the shop image from any available mirror
+        if: matrix.scenario != 'nginx'
+        run: |
+          image=public.ecr.aws/docker/library/python:3.13-alpine
+          for attempt in 1 2 3; do
+            for source in docker.io/library mirror.gcr.io/library public.ecr.aws/docker/library; do
+              if docker pull --quiet "$source/python:3.13-alpine"; then
+                docker tag "$source/python:3.13-alpine" "$image"
+                echo "CHAOS_CI_PRELOAD_IMAGES=$image" >> "$GITHUB_ENV"
+                exit 0
+              fi
+            done
+            sleep $((attempt * 10))
+          done
+          echo "::warning::no mirror served python:3.13-alpine; the cluster will pull it"
+
       - name: Run chaos pipeline
         run: |
           set +e

@@ -258,6 +258,10 @@ flowchart LR
 The cluster is deleted at the end, including after errors, unless you
 pass `--keep-cluster`.
 
+To avoid registry rate limits, set `CHAOS_CI_PRELOAD_IMAGES` to a
+space-separated list of images already in the local Docker daemon. They
+are copied into the new cluster before any workload starts.
+
 ## How results are measured
 
 Every probe sample records when its request started. An experiment owns

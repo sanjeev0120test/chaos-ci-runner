@@ -8,6 +8,7 @@ returned `Cluster` carries a kubeconfig path used by everything else.
 from __future__ import annotations
 
 import logging
+import os
 import tempfile
 import time
 import uuid
@@ -15,9 +16,13 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from chaos_ci_runner.shell import require, run
+from chaos_ci_runner.shell import CommandError, require, run
 
 log = logging.getLogger("chaos_ci_runner")
+
+# Space-separated images already in the local Docker daemon. They are copied
+# into every new cluster so its nodes do not pull them from a registry.
+PRELOAD_ENV = "CHAOS_CI_PRELOAD_IMAGES"
 
 
 @dataclass
@@ -93,12 +98,25 @@ def up(
             ]
         )
         _wait_for_nodes(cluster, expected=1 + agents, timeout_s=wait_timeout_s)
+        _preload_images(cluster_name)
     except Exception:
         log.exception("cluster '%s' failed to become ready; deleting it", cluster_name)
         down(cluster)
         raise
     log.info("cluster '%s' ready in %.1fs", cluster_name, time.time() - t0)
     return cluster
+
+
+def _preload_images(cluster_name: str) -> None:
+    """Import local images named in PRELOAD_ENV. Best-effort: nodes can still pull."""
+    images = os.environ.get(PRELOAD_ENV, "").split()
+    if not images:
+        return
+    log.info("preloading %s into '%s'", ", ".join(images), cluster_name)
+    try:
+        run(["k3d", "image", "import", *images, "--cluster", cluster_name], timeout=120)
+    except CommandError as e:
+        log.warning("image preload failed; nodes will pull instead: %s", e)
 
 
 def down(cluster: Cluster) -> None:
