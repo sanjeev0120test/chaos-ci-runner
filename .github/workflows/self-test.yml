@@ -90,6 +90,22 @@ jobs:
       - name: Doctor (preflight)
         run: uv run chaos-ci-runner doctor
 
+      # One registry rate limiting anonymous pulls (HTTP 429) used to time out
+      # the rollout. Point the shop at the first mirror that serves the image.
+      - name: Pick a working registry for the shop image
+        if: matrix.scenario != 'nginx'
+        run: |
+          for attempt in 1 2 3; do
+            for source in docker.io/library mirror.gcr.io/library public.ecr.aws/docker/library; do
+              if docker pull --quiet "$source/python:3.13-alpine"; then
+                sed -i "s|docker.io/library/python:3.13-alpine|$source/python:3.13-alpine|" examples/shop/k8s/*.yaml
+                exit 0
+              fi
+            done
+            sleep $((attempt * 10))
+          done
+          echo "::warning::no mirror served python:3.13-alpine; keeping the default"
+
       - name: Run chaos pipeline
         run: |
           set +e
