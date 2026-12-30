@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from chaos_ci_runner.cluster import Cluster, _preload_images, down, up
+from chaos_ci_runner.cluster import Cluster, down, up
 from chaos_ci_runner.shell import CommandError
 
 
@@ -59,27 +59,3 @@ def test_up_deletes_cluster_when_startup_fails(tmp_path: Path, monkeypatch) -> N
         up(name="ccr-leak", wait_timeout_s=30)
     assert deleted == ["ccr-leak"]
     assert not (kube_dir / "kubeconfig").exists()
-
-
-def test_preload_imports_listed_images(monkeypatch) -> None:
-    calls: list[list[str]] = []
-    monkeypatch.setenv("CHAOS_CI_PRELOAD_IMAGES", "a:1 b:2")
-    monkeypatch.setattr("chaos_ci_runner.cluster.run", lambda args, **kw: calls.append(args))
-    _preload_images("ccr-test")
-    assert calls == [["k3d", "image", "import", "a:1", "b:2", "--cluster", "ccr-test"]]
-
-
-def test_preload_is_off_by_default_and_best_effort(monkeypatch) -> None:
-    calls: list[list[str]] = []
-
-    def explode(args, **kwargs):
-        calls.append(args)
-        raise CommandError("import failed")
-
-    monkeypatch.setattr("chaos_ci_runner.cluster.run", explode)
-    monkeypatch.delenv("CHAOS_CI_PRELOAD_IMAGES", raising=False)
-    _preload_images("ccr-test")
-    assert calls == []
-    monkeypatch.setenv("CHAOS_CI_PRELOAD_IMAGES", "a:1")
-    _preload_images("ccr-test")
-    assert len(calls) == 1
